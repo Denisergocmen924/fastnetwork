@@ -8,6 +8,7 @@ import errno
 import http.client
 import json
 import os
+import queue
 import shutil
 import signal
 import socket
@@ -17,6 +18,7 @@ import struct
 import sys
 import threading
 import time
+from collections import namedtuple
 from urllib.parse import urlsplit
 
 # ----------------------------------------------------------------------------
@@ -67,7 +69,7 @@ PROBLEMS = {
                  "The internet is almost not working here. Try another network."),
     "WRONG_OPTION": (10, "WRONG OPTION",
                      "You typed an option that does not exist.",
-                     "Use: fastnetwork, fastnetwork --mobile or fastnetwork --help"),
+                     "Use: fastnetwork, fastnetwork --mobile, fastnetwork --ping or fastnetwork --help"),
 }
 EXIT_CANCELLED = 130
 
@@ -237,14 +239,20 @@ def has_route():
     return False
 
 
-def tcp_ok(fam, addr, timeout=3):
+def tcp_time(fam, addr, timeout=3):
+    """Time (ms) to open a TCP connection, or None if it failed."""
+    t = time.perf_counter()
     try:
         with socket.socket(fam, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(addr)
-            return True
+        return (time.perf_counter() - t) * 1000
     except OSError:
-        return False
+        return None
+
+
+def tcp_ok(fam, addr, timeout=3):
+    return tcp_time(fam, addr, timeout) is not None
 
 
 def internet_ok():
@@ -610,6 +618,204 @@ def measure_transfer(bar, label, worker, cfg, cap, color):
 
 
 # ----------------------------------------------------------------------------
+# Ping mode (--ping): "Do I have internet?"
+#
+# Idea: collect evidence from 4 independent layers at the same time, then
+# decide from the evidence. A real web answer is the strongest proof; the other
+# layers only explain *why* it failed. Every layer uses 3 different companies
+# (Cloudflare, Google, Quad9/Apple), so one blocked or broken server never
+# gives a wrong answer.
+#
+#   Network   Is there a route at all?                    (no packet is sent)
+#   Internet  Can we open TCP to public IP addresses?     (no DNS needed)
+#   DNS       Can website names be found?
+#   Web       Do known test pages give the exact answer?  (HTTP and HTTPS)
+#             A login page gives a different answer, so we can see it.
+#
+# TCP port 443 is used instead of ICMP: many public networks block ICMP, and
+# ICMP needs root on some systems.
+# ----------------------------------------------------------------------------
+IP_ANCHORS = (
+    (socket.AF_INET, "1.1.1.1"), (socket.AF_INET, "8.8.8.8"), (socket.AF_INET, "9.9.9.9"),
+    (socket.AF_INET6, "2606:4700:4700::1111"), (socket.AF_INET6, "2001:4860:4860::8888"),
+    (socket.AF_INET6, "2620:fe::fe"),
+)
+DNS_NAMES = ("connectivitycheck.gstatic.com", "cp.cloudflare.com", "captive.apple.com")
+
+# A page "passes" when it gives this exact status (and this text, if set).
+Probe = namedtuple("Probe", "name https host path status text")
+WEB_PROBES = (
+    Probe("Google", False, "connectivitycheck.gstatic.com", "/generate_204", 204, None),
+    Probe("Cloudflare", False, "cp.cloudflare.com", "/generate_204", 204, None),
+    Probe("Apple", False, "captive.apple.com", "/hotspot-detect.html", 200, b"Success"),
+    Probe("Google", True, "www.gstatic.com", "/generate_204", 204, None),
+    Probe("Cloudflare", True, "cp.cloudflare.com", "/generate_204", 204, None),
+)
+PING_TIMEOUT = 4  # seconds for the slowest check; most answers come in under 0.3
+
+
+def web_probe(p, ctx):
+    """One page check. Returns (state, ms, error).
+    state: 'ok' (exact answer), 'portal' (a different answer: login page?),
+           'fail' (no answer, or the server had an error)."""
+    t = time.perf_counter()
+    c = None
+    try:
+        if p.https:
+            c = http.client.HTTPSConnection(p.host, timeout=PING_TIMEOUT, context=ctx)
+        else:
+            c = http.client.HTTPConnection(p.host, timeout=PING_TIMEOUT)
+        c.request("GET", p.path, headers=HEADERS)
+        r = c.getresponse()
+        body = r.read(4096)
+        ms = (time.perf_counter() - t) * 1000
+        if r.status == p.status and (p.text is None or p.text in body):
+            return ("ok", ms, None)
+        if r.status == 429 or r.status >= 500:
+            return ("fail", ms, HttpError(r.status))  # their problem, not a login page
+        return ("portal", ms, None)
+    except Exception as e:
+        return ("fail", None, e)
+    finally:
+        close(c)
+
+
+def race(tasks, timeout, enough=lambda results: False):
+    """Run all tasks at the same time. Returns [(key, value)] in finish order.
+    Stops early when enough(results) is True, or after `timeout` seconds."""
+    q = queue.Queue()
+
+    def run(key, fn):
+        try:
+            q.put((key, fn()))
+        except Exception as e:  # a task must never crash the test
+            q.put((key, e))
+
+    for key, fn in tasks:
+        threading.Thread(target=run, args=(key, fn), daemon=True).start()
+    results, deadline = [], time.monotonic() + timeout
+    while len(results) < len(tasks):
+        try:
+            results.append(q.get(timeout=max(deadline - time.monotonic(), 0)))
+        except queue.Empty:
+            break
+        if enough(results):
+            break
+    return results
+
+
+def gather_evidence():
+    """Ask all layers at the same time. Total time = the slowest layer."""
+    if not has_route():
+        return {"route": False, "ip": [], "dns": [], "web": []}
+    ctx = SSL_CTX or ssl.create_default_context()
+    tasks = [(("ip", ip), lambda f=fam, a=ip: tcp_time(f, (a, 443), 3)) for fam, ip in IP_ANCHORS]
+    tasks += [(("dns", h), lambda h=h: dns_ok(h, PING_TIMEOUT)) for h in DNS_NAMES]
+    tasks += [(("web", p), lambda p=p: web_probe(p, ctx)) for p in WEB_PROBES]
+
+    def enough(rs):  # happy path: every layer has one good answer, no need to wait more
+        have = set()
+        for (kind, who), v in rs:
+            if kind == "ip" and isinstance(v, float):
+                have.add("ip")
+            elif kind == "dns" and v is True:
+                have.add("dns")
+            elif kind == "web" and isinstance(v, tuple) and v[0] == "ok":
+                have.add("https" if who.https else "http")
+        return len(have) == 4
+
+    ev = {"route": True, "ip": [], "dns": [], "web": []}
+    for (kind, who), v in race(tasks, PING_TIMEOUT + 1, enough):
+        if kind == "ip" and isinstance(v, float):
+            ev["ip"].append((v, who))
+        elif kind == "dns" and v is True:
+            ev["dns"].append(who)
+        elif kind == "web" and isinstance(v, tuple):
+            ev["web"].append((who, v))
+    ev["ip"].sort()
+    return ev
+
+
+def diagnose(ev):
+    """Read the evidence. Returns (problem, notes); problem is None when online."""
+    if not ev["route"]:
+        return Problem("NO_NETWORK"), []
+    web = ev["web"]
+    # 1. A real, exact web answer means we are online. Nothing else can fake it.
+    if any(r[0] == "ok" for _, r in web):
+        https = [r for p, r in web if p.https]
+        if not any(r[0] == "ok" for r in https):
+            bad = next((r[2] for r in https if isinstance(r[2], ssl.SSLError)), None)
+            if bad:  # web works but secure connections break: clock or traffic changes
+                return classify(bad), []
+            return None, ["HTTP works but HTTPS did not answer. Secure websites may not open."]
+        return None, []
+    # 2. Someone answered, but with the wrong page: a login page.
+    if any(r[0] == "portal" for _, r in web):
+        return Problem("LOGIN"), []
+    # 3. Nothing answered. The lower layers tell us where it stops.
+    if not ev["dns"]:
+        return (Problem("DNS") if ev["ip"] else Problem("NO_INTERNET")), []
+    if not ev["ip"]:
+        return Problem("NO_INTERNET", "Names are found, but no server answers."), []
+    errs = [r[2] for _, r in web if r[2] is not None]
+    return Problem("BLOCKED", type(errs[0]).__name__ if errs else "no answer"), []
+
+
+def show_checks(ev):
+    ok, bad, warn, skip = green("OK  "), red("FAIL"), yellow("WARN"), dim("--  ")
+
+    def row(name, tag, text):
+        print(f"  {name:<12}{tag}  {text}")
+
+    def web_row(name, https, ok_text):
+        rs = [r for p, r in ev["web"] if p.https == https]
+        if any(r[0] == "ok" for r in rs):
+            return row(name, ok, ok_text)
+        if any(r[0] == "portal" for r in rs):
+            return row(name, warn, "a different page answered (login page?)")
+        row(name, bad, "no answer")
+
+    row("Network", ok if ev["route"] else bad, "connected" if ev["route"] else "no network")
+    if not ev["route"]:
+        for name in ("Internet", "DNS", "Web", "Secure web"):
+            row(name, skip, "not checked")
+        return
+    if ev["ip"]:
+        ms, ip = ev["ip"][0]
+        row("Internet", ok, f"{ip} answered in {ms:.0f} ms")
+    else:
+        row("Internet", bad, "no server answered")
+    row("DNS", ok if ev["dns"] else bad, "names are found" if ev["dns"] else "names cannot be found")
+    web_row("Web", False, "web pages answer (HTTP)")
+    web_row("Secure web", True, "secure pages answer (HTTPS)")
+
+
+def run_ping():
+    print(bold("fastnetwork") + dim("  (ping: do I have internet?)"))
+    if sys.stdout.isatty():
+        print(dim("  Checking..."))
+    print()
+    for attempt in range(2):
+        ev = gather_evidence()
+        problem, notes = diagnose(ev)
+        # One more try for problems that can be a short glitch. Not for a missing
+        # network or a login page: those do not fix themselves in one second.
+        if problem is None or problem.key in ("NO_NETWORK", "LOGIN") or attempt == 1:
+            break
+        time.sleep(1)
+    show_checks(ev)
+    line = "-" * 52
+    print(line)
+    if problem is not None:
+        return show_problem(problem)
+    print(f"  Status: {green('ONLINE')} - The internet works.")
+    for n in notes:
+        print(f"  {yellow('!')} {n}")
+    return 0
+
+
+# ----------------------------------------------------------------------------
 # Words for results
 # ----------------------------------------------------------------------------
 def rate(value, steps, words):
@@ -717,7 +923,18 @@ fastnetwork - test your internet speed
 USAGE
   fastnetwork            Full test. Takes about 25 seconds.
   fastnetwork --mobile   Small test for mobile data. Uses about 13 MB.
+  fastnetwork --ping     Only answers: "Do I have internet?" Takes 1-2 seconds.
+                         Uses almost no data. Cannot be used with other options.
   fastnetwork --help     Show this help.
+
+PING CHECK (--ping)
+  Checks 4 things at the same time, then tells you where it stops:
+  1. Network   Is there a connection at all?
+  2. Internet  Can we reach public servers (Cloudflare, Google, Quad9)?
+  3. DNS       Can website names be found?
+  4. Web       Do test pages (Google, Cloudflare, Apple) answer correctly?
+               A Wi-Fi login page answers differently, so it is found.
+  Exit code 0 = online. Other codes are listed below.
 
 THE TEST IS THE SAME EVERY TIME
   1. Check the network (Wi-Fi, DNS, login page, test server)
@@ -775,19 +992,30 @@ def main():
     if any(a in ("-h", "--help") for a in args):
         print(help_text(), end="")
         return 0
-    bad = [a for a in args if a not in ("--mobile", "-m")]
+    bad = [a for a in args if a not in ("--mobile", "-m", "--ping", "-p")]
     if bad:
         return show_problem(Problem("WRONG_OPTION", " ".join(bad)))
-    mode = "mobile" if args else "normal"
-    cfg = MODES[mode]
-
-    bar = BottomBar()
-    results, info = {}, {}
+    ping_only = args in (["--ping"], ["-p"])
+    if not ping_only and any(a in ("--ping", "-p") for a in args):
+        return show_problem(Problem("WRONG_OPTION", "--ping cannot be used with other options"))
 
     def on_signal(*_):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, on_signal)
+
+    if ping_only:
+        try:
+            return run_ping()
+        except KeyboardInterrupt:
+            print("\n  Cancelled.")
+            return EXIT_CANCELLED
+
+    mode = "mobile" if args else "normal"
+    cfg = MODES[mode]
+
+    bar = BottomBar()
+    results, info = {}, {}
 
     bar.start()
     try:

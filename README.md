@@ -96,10 +96,60 @@ sudo rm /usr/local/bin/fastnetwork
 ```bash
 fastnetwork            # full test, about 25 seconds
 fastnetwork --mobile   # small test for mobile data, about 13 MB
+fastnetwork --ping     # only answers "do I have internet?", about 1 second
 fastnetwork --help     # explains every result in simple English
 ```
 
-There are no other options.
+`--ping` cannot be used together with other options.
+
+## Do I have internet? (`--ping`)
+
+The normal test answers *"how fast is it?"*. `fastnetwork --ping` answers a
+simpler question: *"am I online at all?"* It takes 1-2 seconds and uses almost
+no data.
+
+```
+$ fastnetwork --ping
+fastnetwork  (ping: do I have internet?)
+
+  Network     OK    connected
+  Internet    OK    1.1.1.1 answered in 15 ms
+  DNS         OK    names are found
+  Web         OK    web pages answer (HTTP)
+  Secure web  OK    secure pages answer (HTTPS)
+----------------------------------------------------
+  Status: ONLINE - The internet works.
+```
+
+It asks four independent layers at the same time, then decides from the evidence:
+
+| Layer | Question | How |
+|---|---|---|
+| Network | Is there a connection at all? | Route lookup (no packet is sent) |
+| Internet | Can we reach public servers? | TCP to `1.1.1.1`, `8.8.8.8`, `9.9.9.9` and their IPv6 versions, port 443. No DNS needed. |
+| DNS | Can website names be found? | Resolves 3 names |
+| Web | Do real pages answer correctly? | Google, Cloudflare and Apple test pages over HTTP, and Google and Cloudflare over HTTPS |
+
+How it decides:
+
+- **One exact web answer = online.** Nothing else can fake it, so a single
+  blocked server never gives a wrong "offline".
+- **A wrong page = Wi-Fi login needed.** A login page answers with a redirect or
+  other content instead of the expected answer.
+- **If nothing answers, the lower layers show where it stops:** no DNS but IP works
+  is a DNS problem, no DNS and no IP is no internet, and so on.
+- **A problem is checked twice** (1 second apart) before it is reported, so a short
+  glitch does not give a false alarm. A missing network or a login page is
+  reported at once.
+- TCP port 443 is used instead of ICMP, because many public networks block ICMP.
+
+The exit codes are the same as in the [table below](#problems-and-exit-codes):
+`0` online, `1` not connected, `2` no internet, `3` DNS problem, `4` Wi-Fi login
+needed, `5` HTTPS failed, `6` blocked.
+
+```bash
+fastnetwork --ping >/dev/null && echo "online" || echo "offline"
+```
 
 ## What the results mean
 
