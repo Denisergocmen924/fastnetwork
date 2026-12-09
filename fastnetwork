@@ -792,30 +792,10 @@ def run_ping():
 
 
 # ----------------------------------------------------------------------------
-# Words for results
+# Results
 # ----------------------------------------------------------------------------
-def rate(value, steps, words):
-    for limit, word in zip(steps, words):
-        if value < limit:
-            return word
-    return words[-1]
-
-
-def rate_down(m): return rate(m, (1, 5, 25, 100), ("Very slow", "Slow", "OK", "Fast", "Very fast"))
-def rate_up(m): return rate(m, (1, 3, 10, 50), ("Very slow", "Slow", "OK", "Fast", "Very fast"))
-def rate_ping(ms): return rate(ms, (20, 50, 100, 200), ("Excellent", "Good", "OK", "High", "Very high"))
-def rate_jitter(ms): return rate(ms, (10, 30), ("Stable", "A little unstable", "Unstable"))
-
-
-def word_color(word):
-    if word in ("Very slow", "Very high", "Unstable", "Slow", "High"):
-        return red(word)
-    if word in ("OK", "A little unstable"):
-        return yellow(word)
-    return green(word)
-
-
-def report(r, info):
+def report(r):
+    """Print the measured values. Only what was measured, no ratings."""
     dl, ul = r.get("down"), r.get("up")
     pg, jt, loss = r.get("ping"), r.get("jitter"), r.get("loss")
     busy = max((x for x in (r.get("busy_down"), r.get("busy_up")) if x is not None), default=None)
@@ -823,60 +803,18 @@ def report(r, info):
     line = "-" * 52
     print(line)
     if dl is not None:
-        print(f"  Download     {bold(f'{fmt_speed(dl):>11}')}   {word_color(rate_down(dl))}")
+        print(f"  Download     {bold(f'{fmt_speed(dl):>11}')}")
     if ul is not None:
-        print(f"  Upload       {bold(f'{fmt_speed(ul):>11}')}   {word_color(rate_up(ul))}")
+        print(f"  Upload       {bold(f'{fmt_speed(ul):>11}')}")
     if pg is not None:
-        print(f"  Ping         {pg:>8.0f} ms   {word_color(rate_ping(pg))}")
-        print(f"  Jitter       {jt:>8.0f} ms   {word_color(rate_jitter(jt))}")
+        print(f"  Ping         {pg:>8.0f} ms")
+        print(f"  Jitter       {jt:>8.0f} ms")
         print(f"  Lost pings   {loss:>8.0f} %")
     if busy is not None:
         print(f"  Busy ping    {busy:>8.0f} ms")
     used = (r.get("down_bytes", 0) + r.get("up_bytes", 0)) / 1e6
     print(f"  Data used    {used:>8.0f} MB")
     print(line)
-
-    if dl is None or ul is None or pg is None:
-        return  # test did not finish; problem is printed after this
-
-    bloat = (busy - pg) if busy is not None else 0
-    checks = [
-        ("Web, email, music", dl >= 1),
-        ("HD video (1080p)", dl >= 5),
-        ("4K video", dl >= 25),
-        ("Video calls", dl >= 3 and ul >= 1.5 and pg < 150 and jt < 30 and loss < 5),
-        ("Online games", dl >= 3 and pg < 60 and jt < 20 and loss == 0 and bloat < 100),
-        ("Sending big files", ul >= 10),
-    ]
-    print("  What works here:")
-    for name, ok in checks:
-        print(f"    {green('YES') if ok else red('NO ')}  {name}")
-
-    oks = dict(checks)
-    if oks["Online games"] and oks["4K video"]:
-        status = green("EXCELLENT") + " - Everything works well."
-    elif oks["Video calls"] and oks["HD video (1080p)"]:
-        status = green("GOOD") + " - Good for work, calls and video."
-    elif oks["Web, email, music"]:
-        status = yellow("BASIC") + " - OK for web and email. Calls and video may have problems."
-    else:
-        status = red("POOR") + " - The internet is very slow here."
-    print(line)
-    print(f"  Status: {status}")
-
-    notes = []
-    if loss > 0:
-        notes.append(f"{loss:.0f}% of pings did not come back. The connection drops sometimes.")
-    if jt >= 30:
-        notes.append("Ping changes a lot. Calls may freeze.")
-    if bloat >= 100:
-        notes.append("When the internet is busy, it becomes slow to answer. Calls lag if someone downloads.")
-    if pg >= 150:
-        notes.append("Ping is high. Everything feels a little late.")
-    if info.get("trace_warp", "off") != "off" or "cloudflare" in str(info.get("asOrganization", "")).lower():
-        notes.append("You may be using a VPN. These results show the VPN speed.")
-    for n in notes:
-        print(f"  {yellow('!')} {n}")
 
 
 def show_problem(p):
@@ -916,7 +854,7 @@ THE TEST IS THE SAME EVERY TIME
   3. Download: 10 seconds
   4. Upload: 10 seconds
   Test server: speed.cloudflare.com (the closest one to you)
-  The test can use a lot of data on fast internet
+  Data use: about 12.5 MB for every 10 Mbps, in each direction
   (about 250 MB if download and upload are both 100 Mbps).
 
 RESULTS
@@ -927,24 +865,10 @@ RESULTS
   Ping         Time for a small message to go and come back.
                Smaller is better. ms = milliseconds (1000 ms = 1 second).
   Jitter       How much the ping changes. Smaller is better.
-               Big jitter = calls and games are not smooth.
   Lost pings   Pings that did not come back. 0 % is best.
-  Busy ping    Ping while the internet is busy (during the test).
-               If it is much bigger than Ping, calls lag when
-               someone downloads something.
+  Busy ping    Ping during the download and upload.
+               Closer to Ping is better.
   Data used    How much internet data the test used.
-
-WORDS
-  Download (Mbps):  under 1 Very slow | 1-5 Slow | 5-25 OK | 25-100 Fast | 100+ Very fast
-  Upload (Mbps):    under 1 Very slow | 1-3 Slow | 3-10 OK | 10-50 Fast  | 50+ Very fast
-  Ping (ms):        under 20 Excellent | 20-50 Good | 50-100 OK | 100-200 High | 200+ Very high
-  Jitter (ms):      under 10 Stable | 10-30 A little unstable | 30+ Unstable
-
-STATUS
-  EXCELLENT    Everything works well, also games and 4K video.
-  GOOD         Good for work, video calls and HD video.
-  BASIC        OK for web and email. Calls and video may have problems.
-  POOR         The internet is very slow.
 
 PROBLEMS AND EXIT CODES
   0    OK                    The test finished.
@@ -1021,11 +945,11 @@ def main():
     except Exception as e:
         bar.stop()
         if results:
-            report(results, info)
+            report(results)
         return show_problem(classify(e))
 
     bar.stop()
-    report(results, info)
+    report(results)
     return 0
 
 

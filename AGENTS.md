@@ -14,9 +14,9 @@ wins; then fix this file.
 - **Name:** fastnetwork. **License:** MIT. **Repo:** github.com/Denisergocmen924/fastnetwork
 - **What it is:** a terminal internet tool, a single Python 3 file, standard library only.
 - **Two jobs:**
-  1. `fastnetwork`: a speed test that also **explains why the
-     network is bad** (bufferbloat, jitter, loss, login pages, DNS, blocked servers) and
-     says what works on it (video calls, 4K, games...).
+  1. `fastnetwork`: a speed test (download, upload, ping, jitter, loss, busy ping) that
+     also **explains why the network does not work** (login pages, DNS, blocked servers,
+     lost connection...). It shows only measured numbers, with no ratings.
   2. `fastnetwork --ping`: answers only **"Do I have internet?"**, usually in under 1 second
      when online (up to 11 s when there is a problem), and says where it stops when the
      answer is no.
@@ -119,7 +119,7 @@ produces 7, 8, 9.
 7. **Test steps:** `check_network`, `measure_ping`, `stalled`, `measure_transfer`.
 8. **Ping mode:** `IP_ANCHORS`, `DNS_NAMES`, `Probe`, `WEB_PROBES`, `PING_TIMEOUT`,
    `web_probe`, `race`, `gather_evidence`, `diagnose`, `show_checks`, `run_ping`.
-9. **Words for results:** `rate`, `rate_down/up/ping/jitter`, `word_color`, `report`, `show_problem`.
+9. **Results:** `report`, `show_problem`.
 10. **`HELP`** string, `help_text()`, `main()`, and the `__main__` guard.
 
 ### Naming trap
@@ -183,32 +183,14 @@ also the scale of the time bar.
 
 `Counter.get()` returns bytes **really received**: `n - sum(queued(sock))`. `queued()` asks the OS how many bytes are still in the send queue: Linux `ioctl(TIOCOUTQ)`, macOS `SO_NWRITE` (`0x1024`). Without this, big socket buffers would make upload look faster than reality. On other platforms (Windows) `queued()` returns 0, so upload is likely **overstated** there. This is a known limitation. `SNDBUF` limits how much can sit in the queue.
 
-### `report(results, info)`
+### `report(results)`
 
-Prints the summary. Rating helpers use `rate(value, steps, words)`:
-
-| Metric | Steps -> words |
-|---|---|
-| Download Mbps | <1 Very slow, <5 Slow, <25 OK, <100 Fast, else Very fast |
-| Upload Mbps | <1 Very slow, <3 Slow, <10 OK, <50 Fast, else Very fast |
-| Ping ms | <20 Excellent, <50 Good, <100 OK, <200 High, else Very high |
-| Jitter ms | <10 Stable, <30 A little unstable, else Unstable |
-
-`busy` = max of busy ping during download and during upload. `bloat = busy - ping`.
-
-"What works here" checks (`checks` list in `report`):
-- Web, email, music: `dl >= 1`
-- HD video: `dl >= 5`
-- 4K video: `dl >= 25`
-- Video calls: `dl >= 3 and ul >= 1.5 and ping < 150 and jitter < 30 and loss < 5`
-- Online games: `dl >= 3 and ping < 60 and jitter < 20 and loss == 0 and bloat < 100`
-- Sending big files: `ul >= 10`
-
-Status: EXCELLENT = games and 4K; GOOD = video calls and HD; BASIC = web works; else POOR.
-Warning notes (`!`): lost pings > 0, jitter >= 30, bloat >= 100, ping >= 150, VPN suspected
-(`trace_warp != "off"` or ASN org contains "cloudflare").
-If the test failed half-way, `main()` still calls `report()` with the partial results (it
-returns early when download, upload or ping is missing), then prints the problem.
+Prints only the measured values between two separator lines: Download, Upload, Ping,
+Jitter, Lost pings, Busy ping, Data used. There are no rating words, no "what works"
+list, no status line and no notes. `Busy ping` = the larger of the busy ping during
+download and during upload. Lines whose value is missing are skipped.
+If the test failed half-way, `main()` still calls `report()` with the partial results,
+then prints the problem.
 
 ## 8. `--ping` mode: "Do I have internet?"
 
@@ -341,10 +323,9 @@ When you change any of these, update all places:
 |---|---|
 | New or changed problem / exit code | `PROBLEMS` (code); README exit-code table; README example script if relevant. `--help` updates itself. |
 | New or changed CLI option | `main()` parsing; `HELP` text; README Usage; `WRONG_OPTION` tip text in `PROBLEMS`; section 4 here |
-| Changed rating thresholds | `rate_*` calls in code; `HELP` "WORDS"; README "Ratings" table |
 | Changed test settings (constants) | `HELP` "USAGE" and "THE TEST IS THE SAME EVERY TIME"; README Usage, "How the test works" table and "Data use"; section 7 here |
 | Changed `--ping` layers or probes | code constants; `HELP` "PING CHECK"; README "Do I have internet?" section; section 8 here |
-| New "what works" check or status | `report`; README example and status table; `HELP` "STATUS" |
+| New or changed result line | `report`; README example and "What the results mean" table; `HELP` "RESULTS" |
 
 `HELP` is a normal string passed through `.format(problems=...)`: any literal `{` or `}` in it
 must be doubled, or `--help` will crash.

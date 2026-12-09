@@ -1,6 +1,6 @@
 # fastnetwork
 
-**An internet speed test for the terminal that also tells you *why* the network is bad.**
+**An internet speed test for the terminal that also tells you *why* the network does not work.**
 
 Made for cafés, hotels, co-working spaces and other shared Wi-Fi.
 One file. No dependencies. Just Python 3.
@@ -28,40 +28,25 @@ When the test ends, you get a summary:
 
 ```
 ----------------------------------------------------
-  Download       48.1 Mbps   Fast
-  Upload         12.4 Mbps   Fast
-  Ping               18 ms   Excellent
-  Jitter              3 ms   Stable
+  Download       48.1 Mbps
+  Upload         12.4 Mbps
+  Ping               18 ms
+  Jitter              3 ms
   Lost pings          0 %
   Busy ping         210 ms
   Data used          78 MB
 ----------------------------------------------------
-  What works here:
-    YES  Web, email, music
-    YES  HD video (1080p)
-    YES  4K video
-    YES  Video calls
-    NO   Online games
-    YES  Sending big files
-----------------------------------------------------
-  Status: GOOD - Good for work, calls and video.
-  ! When the internet is busy, it becomes slow to answer. Calls lag if someone downloads.
 ```
 
-## Why another speed test?
-
-Most speed tests give you numbers. When something is wrong, they show an error
-and stop. `fastnetwork` tries to answer the question you actually have:
-*"Can I work here?"*
+## Features
 
 - **It finds the reason when the network does not work.** "No network",
   "no internet", "DNS is broken", "the Wi-Fi wants you to log in",
   "the connection dropped during the test" and more. Each one has a
   plain-English message, a tip and its own [exit code](#problems-and-exit-codes).
-- **It measures *busy ping* (bufferbloat).** On shared Wi-Fi, this number
-  often explains why video calls freeze even when the speed looks good.
-- **It tells you what works.** Video calls, 4K video, online games and more,
-  based on the results.
+- **It measures *busy ping*.** This is the ping while the download and upload
+  are running. The difference from the normal ping is the extra delay the
+  network adds when it is busy (bufferbloat).
 - **It runs the same test every time,** so you can compare places.
 - **It needs nothing to install.** One Python file, standard library only.
 
@@ -155,29 +140,12 @@ fastnetwork --ping >/dev/null && echo "online" || echo "offline"
 | **Download** | How fast you get data: websites, videos, files. | Bigger |
 | **Upload** | How fast you send data: video calls, sending files. | Bigger |
 | **Ping** | Time for a small message to go to the server and come back. | Smaller |
-| **Jitter** | How much the ping changes from one try to the next. High jitter = calls and games are not smooth. | Smaller |
-| **Lost pings** | Pings that never came back. Anything above 0 % means the connection drops sometimes. | 0 % |
-| **Busy ping** | Ping measured *while* the download and upload tests are running. If it is much higher than the normal ping, calls will lag whenever someone on the network downloads something. | Close to Ping |
+| **Jitter** | How much the ping changes from one try to the next. | Smaller |
+| **Lost pings** | Pings that never came back. | 0 % |
+| **Busy ping** | Ping measured *while* the download and upload tests are running. | Close to Ping |
 | **Data used** | How much data the test used. | — |
 
-Ratings:
-
-| | Very slow / Very high | Slow / High | OK | Fast / Good | Very fast / Excellent |
-|---|---|---|---|---|---|
-| Download (Mbps) | under 1 | 1–5 | 5–25 | 25–100 | 100+ |
-| Upload (Mbps) | under 1 | 1–3 | 3–10 | 10–50 | 50+ |
-| Ping (ms) | 200+ | 100–200 | 50–100 | 20–50 | under 20 |
-
-Jitter: under 10 ms is *Stable*, 10–30 ms is *A little unstable*, over 30 ms is *Unstable*.
-
-Overall status:
-
-| Status | Meaning |
-|---|---|
-| **EXCELLENT** | Everything works well, also games and 4K video. |
-| **GOOD** | Good for work, video calls and HD video. |
-| **BASIC** | OK for web and email. Calls and video may have problems. |
-| **POOR** | The internet is very slow. |
+`fastnetwork` shows only the measured numbers. It does not rate them.
 
 ## Problems and exit codes
 
