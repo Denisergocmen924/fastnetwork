@@ -63,7 +63,7 @@ and stop. `fastnetwork` tries to answer the question you actually have:
 - **It tells you what works.** Video calls, 4K video, online games and more,
   based on the results.
 - **It runs the same test every time,** so you can compare places.
-- **It has a mobile data mode** that uses about 13 MB.
+- **It has a mobile data mode** that uses up to about 13 MB.
 - **It needs nothing to install.** One Python file, standard library only.
 
 ## Install
@@ -95,8 +95,8 @@ sudo rm /usr/local/bin/fastnetwork
 
 ```bash
 fastnetwork            # full test, about 25 seconds
-fastnetwork --mobile   # small test for mobile data, about 13 MB
-fastnetwork --ping     # only answers "do I have internet?", about 1 second
+fastnetwork --mobile   # small test for mobile data, up to about 13 MB
+fastnetwork --ping     # only answers "do I have internet?", usually under 1 second
 fastnetwork --help     # explains every result in simple English
 ```
 
@@ -105,8 +105,9 @@ fastnetwork --help     # explains every result in simple English
 ## Do I have internet? (`--ping`)
 
 The normal test answers *"how fast is it?"*. `fastnetwork --ping` answers a
-simpler question: *"am I online at all?"* It takes 1-2 seconds and uses almost
-no data.
+simpler question: *"am I online at all?"* When you are online, it usually
+answers in under 1 second. When there is a problem, it can take up to 11 seconds,
+because it waits for slow answers and checks twice. It uses almost no data.
 
 ```
 $ fastnetwork --ping
@@ -140,7 +141,7 @@ How it decides:
   is a DNS problem, no DNS and no IP is no internet, and so on.
 - **A problem is checked twice** (1 second apart) before it is reported, so a short
   glitch does not give a false alarm. A missing network or a login page is
-  reported at once.
+  reported after the first check.
 - TCP port 443 is used instead of ICMP, because many public networks block ICMP.
 
 The exit codes are the same as in the [table below](#problems-and-exit-codes):
@@ -221,8 +222,8 @@ The test is the same every time:
 |---|---|---|
 | 1. Check the network | network → DNS → Wi-Fi login page → test server | same |
 | 2. Ping | 20 times | 10 times |
-| 3. Download | 10 seconds, 6 connections | max 10 MB, 4 connections |
-| 4. Upload | 10 seconds, 6 connections | max 3 MB, 4 connections |
+| 3. Download | 10 seconds, 6 connections | 5 seconds, max 10 MB, 4 connections |
+| 4. Upload | 10 seconds, 6 connections | 5 seconds, max 3 MB, 4 connections |
 
 Some details about accuracy:
 
@@ -246,6 +247,9 @@ Some details about accuracy:
 **Data use:** in a normal test, every 10 Mbps of speed uses about 12.5 MB
 (10 seconds of data). So a 100 Mbps download and a 100 Mbps upload use about
 250 MB together. Use `--mobile` on mobile data.
+`--mobile` stops each part after 5 seconds, or earlier when its data limit
+(10 MB download, 3 MB upload) is reached. So it uses about 13 MB on fast
+connections and less on slow ones.
 `--mobile` is shorter, so its results are a little less exact on very fast connections.
 
 ## Test server

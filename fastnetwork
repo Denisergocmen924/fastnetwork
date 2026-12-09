@@ -922,9 +922,11 @@ fastnetwork - test your internet speed
 
 USAGE
   fastnetwork            Full test. Takes about 25 seconds.
-  fastnetwork --mobile   Small test for mobile data. Uses about 13 MB.
-  fastnetwork --ping     Only answers: "Do I have internet?" Takes 1-2 seconds.
-                         Uses almost no data. Cannot be used with other options.
+  fastnetwork --mobile   Small test for mobile data. Uses up to about 13 MB.
+  fastnetwork --ping     Only answers: "Do I have internet?"
+                         Usually under 1 second when online, up to 11 seconds
+                         when there is a problem. Uses almost no data.
+                         Cannot be used with other options.
   fastnetwork --help     Show this help.
 
 PING CHECK (--ping)
@@ -939,8 +941,9 @@ PING CHECK (--ping)
 THE TEST IS THE SAME EVERY TIME
   1. Check the network (Wi-Fi, DNS, login page, test server)
   2. Ping: 20 times            (mobile: 10 times)
-  3. Download: 10 seconds      (mobile: max 10 MB)
-  4. Upload: 10 seconds        (mobile: max 3 MB)
+  3. Download: 10 seconds      (mobile: 5 seconds, max 10 MB)
+  4. Upload: 10 seconds        (mobile: 5 seconds, max 3 MB)
+  Mobile mode stops early when the data limit is reached.
   Test server: speed.cloudflare.com (the closest one to you)
   A normal test can use a lot of data on fast internet
   (about 250 MB if download and upload are both 100 Mbps).

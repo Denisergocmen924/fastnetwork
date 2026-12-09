@@ -17,8 +17,9 @@ wins; then fix this file.
   1. `fastnetwork` / `fastnetwork --mobile`: a speed test that also **explains why the
      network is bad** (bufferbloat, jitter, loss, login pages, DNS, blocked servers) and
      says what works on it (video calls, 4K, games...).
-  2. `fastnetwork --ping`: answers only **"Do I have internet?"** in 1-2 seconds, and says
-     where it stops when the answer is no.
+  2. `fastnetwork --ping`: answers only **"Do I have internet?"**, usually in under 1 second
+     when online (up to 11 s when there is a problem), and says where it stops when the
+     answer is no.
 - **Target user:** a normal person on shared Wi-Fi (cafe, hotel, co-working) asking
   "Can I work here?". Not a network engineer. All user-facing text is plain English.
 - **Not affiliated** with Cloudflare, Google, Apple or Ookla. Does not use fast.com.
@@ -63,8 +64,8 @@ copying the file to `/usr/local/bin/fastnetwork`.
 | Invocation | Behavior |
 |---|---|
 | `fastnetwork` | normal speed test, about 25 s |
-| `fastnetwork --mobile` or `-m` | small test, about 13 MB |
-| `fastnetwork --ping` or `-p` | "do I have internet?" check, 1-2 s |
+| `fastnetwork --mobile` or `-m` | small test, up to about 13 MB |
+| `fastnetwork --ping` or `-p` | "do I have internet?" check, usually under 1 s (up to 11 s on problems) |
 | `fastnetwork --help` or `-h` | help text (checked first; wins over everything) |
 
 Parsing rules in `main()`, in this order:
@@ -141,14 +142,18 @@ The word "ping" means two different things:
 |---|---|---|
 | pings | 20 | 10 |
 | conns (parallel connections) | 6 | 4 |
-| seconds | 10 | 5 (time bar scale) |
+| seconds (time limit per direction) | 10 | 5 (stops earlier when the cap is reached) |
 | warmup (not counted) | 2.0 s | 1.0 s |
 | down_cap / up_cap (data limit) | none | 10 MB / 3 MB |
 | down_req / up_req (bytes per request) | 25 MB / 10 MB | 1 MB / 0.5 MB |
 | sndbuf (socket send buffer) | 512 KiB | 128 KiB |
 
-The README says mobile uses about 13 MB (10 + 3 download/upload caps). Normal mode is
-time-based: about 12.5 MB per 10 Mbps of speed per direction.
+Mobile mode stops each direction at whichever comes first: `seconds` (5 s) or the data cap.
+So it uses up to about 13 MB (10 + 3 download/upload caps). The caps are only reached above
+about 16 Mbps down / 5 Mbps up (cap / 5 s); slower lines hit the 5 s limit and use less.
+`seconds` is also the scale of the time bar (in capped mode the bar shows the larger of
+time and data progress). Normal mode is time-based: about 12.5 MB per 10 Mbps of speed per
+direction.
 
 ### `check_network(bar)` - sequential diagnosis, returns server info dict
 
@@ -275,6 +280,13 @@ answer HTTP with a login page. Looking at IP first would wrongly say "no interne
 **Retry:** in `run_ping`, if the first round gives a problem other than `NO_NETWORK`/`LOGIN`,
 wait 1 s and gather again; the second round's result is final. Online or those two cases stop at once.
 
+**Timing** (measured on Linux, wall time including Python start-up): online about 0.2-0.35 s;
+no route instant; `LOGIN` up to about 5 s (one round: `race` waits for the other tasks or the
+5 s deadline); other problems up to about 11 s (5 s round + 1 s pause + 5 s round). The
+failure times were measured with the scenario method of section 13 (hanging DNS/TCP/web
+tasks). `HELP` and README say "usually under 1 second when online, up to 11 seconds when
+there is a problem"; keep them in sync if `PING_TIMEOUT`, the `race` deadline or the retry change.
+
 **Output:** 5 rows (Network, Internet, DNS, Web, Secure web) with `OK`/`FAIL`/`WARN`/`--`
 tags, a separator, then `Status: ONLINE - The internet works.` (plus `!` notes) or the
 standard `show_problem` block. When there is no route, the other four rows show `--  not checked`.
@@ -336,7 +348,7 @@ When you change any of these, update all places:
 | New or changed problem / exit code | `PROBLEMS` (code); README exit-code table; README example script if relevant. `--help` updates itself. |
 | New or changed CLI option | `main()` parsing; `HELP` text; README Usage; `WRONG_OPTION` tip text in `PROBLEMS`; section 4 here |
 | Changed rating thresholds | `rate_*` calls in code; `HELP` "WORDS"; README "Ratings" table |
-| Changed test settings (`MODES`) | `HELP` "THE TEST IS THE SAME EVERY TIME"; README "How the test works" table and "Data use" |
+| Changed test settings (`MODES`) | `HELP` "USAGE" and "THE TEST IS THE SAME EVERY TIME"; README intro bullet, Usage, "How the test works" table and "Data use"; section 7 here |
 | Changed `--ping` layers or probes | code constants; `HELP` "PING CHECK"; README "Do I have internet?" section; section 8 here |
 | New "what works" check or status | `report`; README example and status table; `HELP` "STATUS" |
 
@@ -349,7 +361,7 @@ There is no automated suite. Practical checks:
 
 ```bash
 ./fastnetwork --ping; echo $?              # expect ONLINE and 0
-./fastnetwork --mobile; echo $?            # ~13 MB, full flow
+./fastnetwork --mobile; echo $?            # up to ~13 MB, full flow
 ./fastnetwork --help                       # prints help, exit 0
 ./fastnetwork --ping --mobile; echo $?     # exit 10
 unshare -rn ./fastnetwork --ping; echo $?  # no network namespace -> exit 1
@@ -369,7 +381,8 @@ that returns 503 (server error). An HTTPS probe pointed at a plain-HTTP port giv
 `ssl.SSLError` (the "SECURE" case). Twelve scenarios were verified this way: online,
 HTTPS-closed note, SSL error, login page (with and without IP anchors), 503 only,
 all closed, DNS broken, DNS+IP broken, IP broken only, no route, web OK with IP blocked.
-Run such scripts with `python3 -I` and keep them outside the repo.
+Run such scripts with `python3 -I -B` and keep them outside the repo. The `-B` matters:
+`SourceFileLoader` otherwise writes `__pycache__/` next to `fastnetwork` (see rule 10).
 
 ## 14. Design decisions (the "why")
 
@@ -385,7 +398,7 @@ Run such scripts with `python3 -I` and keep them outside the repo.
   freeze on shared Wi-Fi even when speed looks fine.
 - **Parallel connections + warm-up skip:** one TCP connection often cannot fill a fast line, and TCP
   slow start would lower the average.
-- **Mobile mode caps data, not just time:** protects metered connections (about 13 MB).
+- **Mobile mode caps data, not just time:** protects metered connections (up to about 13 MB).
 - **Distinct exit codes:** scripts can react (for example, open the login page on code 4).
 - **Single file, stdlib only:** easy to install (`curl` into `/usr/local/bin`), audit and share.
 
@@ -410,6 +423,10 @@ Run such scripts with `python3 -I` and keep them outside the repo.
 
 - "Does it need root?" No. Nothing in either mode needs elevated rights.
 - "Does `--ping` use data?" A few KB.
+- "How long does `--ping` take?" Usually under 1 second when online. Up to 11 seconds when
+  there is a problem, because it waits for slow answers and checks twice.
+- "How long and how much data is `--mobile`?" Each direction stops after 5 s or at its cap
+  (10 MB down, 3 MB up), whichever comes first: up to about 13 MB in total.
 - "How much data does the normal test use?" About 12.5 MB per 10 Mbps per direction (10 s each).
 - "Why is upload lower or higher than other tools?" It counts bytes the server received, not bytes handed to
   the OS (Linux/macOS).
