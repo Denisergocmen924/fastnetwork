@@ -29,14 +29,13 @@ PORTAL_CHECK = ("connectivitycheck.gstatic.com", "/generate_204")
 HEADERS = {"User-Agent": "fastnetwork/1.0"}
 CHUNK = 64 * 1024
 
-MODES = {
-    "normal": dict(pings=20, conns=6, seconds=10, warmup=2.0,
-                   down_cap=None, up_cap=None,
-                   down_req=25_000_000, up_req=10_000_000, sndbuf=512 * 1024),
-    "mobile": dict(pings=10, conns=4, seconds=5, warmup=1.0,
-                   down_cap=10_000_000, up_cap=3_000_000,
-                   down_req=1_000_000, up_req=500_000, sndbuf=128 * 1024),
-}
+PINGS = 20               # timed pings
+CONNS = 6                # parallel connections for download and upload
+SECONDS = 10             # time for download, and again for upload
+WARMUP = 2.0             # seconds at the start that are not counted
+DOWN_REQ = 25_000_000    # bytes asked for in one download request
+UP_REQ = 10_000_000      # bytes sent in one upload request
+SNDBUF = 512 * 1024      # socket send buffer for upload
 
 # key: (exit code, title, what happened, what to do)
 PROBLEMS = {
@@ -69,7 +68,7 @@ PROBLEMS = {
                  "The internet is almost not working here. Try another network."),
     "WRONG_OPTION": (10, "WRONG OPTION",
                      "You typed an option that does not exist.",
-                     "Use: fastnetwork, fastnetwork --mobile, fastnetwork --ping or fastnetwork --help"),
+                     "Use: fastnetwork, fastnetwork --ping or fastnetwork --help"),
 }
 EXIT_CANCELLED = 130
 
@@ -214,7 +213,7 @@ def connect(timeout=10, sndbuf=None):
         c = http.client.HTTPConnection(HOST, PORT, timeout=timeout)
     c.connect()
     if sndbuf:
-        # Small send buffer: mobile mode does not send more than needed.
+        # Limit the send buffer, so only a little data waits in it (see queued).
         c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
     return c
 
@@ -349,22 +348,14 @@ def queued(sock):
 
 
 class Counter:
-    def __init__(self, cap):
+    def __init__(self):
         self.n = 0
-        self.cap = cap
-        self.done_at = None
         self.socks = set()  # upload sockets
         self.lock = threading.Lock()
 
     def add(self, k):
-        """Returns True when the data limit (mobile mode) is reached."""
         with self.lock:
             self.n += k
-            if self.cap and self.n >= self.cap:
-                if self.done_at is None:
-                    self.done_at = time.monotonic()
-                return True
-            return False
 
     def sent(self):
         with self.lock:
@@ -395,13 +386,13 @@ def fmt_speed(m):
 # ----------------------------------------------------------------------------
 # Workers
 # ----------------------------------------------------------------------------
-def download_worker(stop, counter, errors, cfg):
+def download_worker(stop, counter, errors):
     conn = None
     while not stop.is_set():
         try:
             if conn is None:
                 conn = connect()
-            conn.request("GET", f"{PATH}/__down?bytes={cfg['down_req']}", headers=HEADERS)
+            conn.request("GET", f"{PATH}/__down?bytes={DOWN_REQ}", headers=HEADERS)
             r = conn.getresponse()
             if r.status != 200:
                 r.read()
@@ -410,8 +401,7 @@ def download_worker(stop, counter, errors, cfg):
                 b = r.read(CHUNK)
                 if not b:
                     break
-                if counter.add(len(b)):
-                    stop.wait()  # data limit reached: stop reading
+                counter.add(len(b))
             if stop.is_set():
                 break
         except Exception as e:
@@ -425,27 +415,25 @@ def download_worker(stop, counter, errors, cfg):
 UPLOAD_DATA = os.urandom(CHUNK)
 
 
-def upload_worker(stop, counter, errors, cfg):
+def upload_worker(stop, counter, errors):
     conn = None
-    size = cfg["up_req"]
     while not stop.is_set():
         try:
             if conn is None:
-                conn = connect(sndbuf=cfg["sndbuf"])
+                conn = connect(sndbuf=SNDBUF)
                 counter.socks.add(conn.sock)
             conn.putrequest("POST", PATH + "/__up")
             for k, v in HEADERS.items():
                 conn.putheader(k, v)
             conn.putheader("Content-Type", "application/octet-stream")
-            conn.putheader("Content-Length", str(size))
+            conn.putheader("Content-Length", str(UP_REQ))
             conn.endheaders()
-            left = size
+            left = UP_REQ
             while left > 0 and not stop.is_set():
                 n = min(CHUNK, left)
                 conn.send(UPLOAD_DATA[:n])
                 left -= n
-                if counter.add(n):
-                    stop.wait()  # data limit reached: let the rest arrive
+                counter.add(n)
             if stop.is_set():
                 break
             r = conn.getresponse()
@@ -504,9 +492,9 @@ def check_network(bar):
     return info
 
 
-def measure_ping(bar, count):
+def measure_ping(bar):
     times, fails, conn, last_err = [], 0, None, None
-    for i in range(count):
+    for i in range(PINGS):
         try:
             if conn is None:
                 conn = connect(3)
@@ -520,13 +508,13 @@ def measure_ping(bar, count):
             close(conn)
             conn = None
         text = f"{times[-1]:.1f} ms" if times else "..."
-        bar.draw((i + 1) / count * 100, "Ping", text, "44;97")
+        bar.draw((i + 1) / PINGS * 100, "Ping", text, "44;97")
         time.sleep(0.05)
     close(conn)
     if not times:
         raise classify(last_err) if last_err else Problem("LOST")
     jitter = statistics.mean(abs(a - b) for a, b in zip(times, times[1:])) if len(times) > 1 else 0.0
-    return statistics.median(times), jitter, fails / count * 100
+    return statistics.median(times), jitter, fails / PINGS * 100
 
 
 def stalled(errors):
@@ -545,26 +533,24 @@ def stalled(errors):
     return Problem("TOO_SLOW")
 
 
-def measure_transfer(bar, label, worker, cfg, cap, color):
-    counter = Counter(cap)
+def measure_transfer(bar, label, worker, color):
+    counter = Counter()
     stop = threading.Event()
     errors, busy = [], []
-    threads = [threading.Thread(target=worker, args=(stop, counter, errors, cfg), daemon=True)
-               for _ in range(cfg["conns"])]
+    threads = [threading.Thread(target=worker, args=(stop, counter, errors), daemon=True)
+               for _ in range(CONNS)]
     threads.append(threading.Thread(target=busy_ping_worker, args=(stop, busy), daemon=True))
     for t in threads:
         t.start()
 
-    seconds, warmup = cfg["seconds"], cfg["warmup"]
     t0 = time.monotonic()
     samples = [(t0, 0)]
     start = None
     result = None
-    end = None
     last_n, last_move, logged = 0, t0, 0
     try:
         while True:
-            time.sleep(0.02 if cap else 0.05)
+            time.sleep(0.05)
             t, n = time.monotonic(), counter.get()
             el = t - t0
             samples.append((t, n))
@@ -572,7 +558,7 @@ def measure_transfer(bar, label, worker, cfg, cap, color):
                 last_n, last_move = n, t
 
             # Skip the slow start; measure only after it.
-            if start is None and (el >= warmup or (cap and n >= cap * 0.25)):
+            if start is None and el >= WARMUP:
                 start = (t, n)
             if start and t - start[0] > 0.05:
                 result = mbps(n - start[1], t - start[0])
@@ -580,11 +566,8 @@ def measure_transfer(bar, label, worker, cfg, cap, color):
             old = next((s for s in samples if s[0] >= t - 1.5), samples[0])
             live = mbps(n - old[1], t - old[0])
 
-            pct = el / seconds * 100
-            if cap:
-                pct = max(pct, n / cap * 100)
             avg = fmt_speed(result) if result is not None else "measuring..."
-            bar.draw(min(pct, 99), label, f"{fmt_speed(live)}  (avg {avg})", color)
+            bar.draw(min(el / SECONDS * 100, 99), label, f"{fmt_speed(live)}  (avg {avg})", color)
 
             if int(el) > logged:
                 logged = int(el)
@@ -596,23 +579,16 @@ def measure_transfer(bar, label, worker, cfg, cap, color):
             if http_errors:
                 raise classify(http_errors[-1])
 
-            # Mobile limit: stop when all limited data has arrived.
-            if cap and counter.sent() >= cap and n >= counter.sent():
-                end = counter.done_at if not counter.socks else t
-                break
             # Nothing is moving: find out why.
-            if t - last_move > 6 or (n == 0 and el >= min(seconds, 8)):
+            if t - last_move > 6 or (n == 0 and el >= 8):
                 raise stalled(errors)
-            if el >= seconds:
+            if el >= SECONDS:
                 break
     finally:
         stop.set()
 
-    n = counter.get()
-    if end and start and end - start[0] > 0.05:
-        result = mbps(n - start[1], end - start[0])
     if not result:
-        result = mbps(n, (end or time.monotonic()) - t0)
+        result = mbps(counter.get(), time.monotonic() - t0)
     bar.draw(100, label, fmt_speed(result), color)
     return result, counter.sent(), (statistics.median(busy) if busy else None)
 
@@ -839,7 +815,7 @@ def word_color(word):
     return green(word)
 
 
-def report(r, mode, info):
+def report(r, info):
     dl, ul = r.get("down"), r.get("up")
     pg, jt, loss = r.get("ping"), r.get("jitter"), r.get("loss")
     busy = max((x for x in (r.get("busy_down"), r.get("busy_up")) if x is not None), default=None)
@@ -899,8 +875,6 @@ def report(r, mode, info):
         notes.append("Ping is high. Everything feels a little late.")
     if info.get("trace_warp", "off") != "off" or "cloudflare" in str(info.get("asOrganization", "")).lower():
         notes.append("You may be using a VPN. These results show the VPN speed.")
-    if mode == "mobile":
-        notes.append("Mobile mode: short test, results are a little less exact.")
     for n in notes:
         print(f"  {yellow('!')} {n}")
 
@@ -921,12 +895,10 @@ HELP = """\
 fastnetwork - test your internet speed
 
 USAGE
-  fastnetwork            Full test. Takes about 25 seconds.
-  fastnetwork --mobile   Small test for mobile data. Uses up to about 13 MB.
+  fastnetwork            Speed test. Takes about 25 seconds.
   fastnetwork --ping     Only answers: "Do I have internet?"
                          Usually under 1 second when online, up to 11 seconds
                          when there is a problem. Uses almost no data.
-                         Cannot be used with other options.
   fastnetwork --help     Show this help.
 
 PING CHECK (--ping)
@@ -940,14 +912,12 @@ PING CHECK (--ping)
 
 THE TEST IS THE SAME EVERY TIME
   1. Check the network (Wi-Fi, DNS, login page, test server)
-  2. Ping: 20 times            (mobile: 10 times)
-  3. Download: 10 seconds      (mobile: 5 seconds, max 10 MB)
-  4. Upload: 10 seconds        (mobile: 5 seconds, max 3 MB)
-  Mobile mode stops early when the data limit is reached.
+  2. Ping: 20 times
+  3. Download: 10 seconds
+  4. Upload: 10 seconds
   Test server: speed.cloudflare.com (the closest one to you)
-  A normal test can use a lot of data on fast internet
+  The test can use a lot of data on fast internet
   (about 250 MB if download and upload are both 100 Mbps).
-  Use --mobile on mobile data.
 
 RESULTS
   Download     How fast you GET data. Websites, videos and files use it.
@@ -995,34 +965,30 @@ def main():
     if any(a in ("-h", "--help") for a in args):
         print(help_text(), end="")
         return 0
-    bad = [a for a in args if a not in ("--mobile", "-m", "--ping", "-p")]
+    bad = [a for a in args if a not in ("--ping", "-p")]
     if bad:
         return show_problem(Problem("WRONG_OPTION", " ".join(bad)))
-    ping_only = args in (["--ping"], ["-p"])
-    if not ping_only and any(a in ("--ping", "-p") for a in args):
-        return show_problem(Problem("WRONG_OPTION", "--ping cannot be used with other options"))
+    if len(args) > 1:
+        return show_problem(Problem("WRONG_OPTION", "Use --ping only once."))
 
     def on_signal(*_):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, on_signal)
 
-    if ping_only:
+    if args:  # --ping
         try:
             return run_ping()
         except KeyboardInterrupt:
             print("\n  Cancelled.")
             return EXIT_CANCELLED
 
-    mode = "mobile" if args else "normal"
-    cfg = MODES[mode]
-
     bar = BottomBar()
     results, info = {}, {}
 
     bar.start()
     try:
-        bar.print(bold("fastnetwork") + dim(f"  ({mode} test)"))
+        bar.print(bold("fastnetwork") + dim("  (speed test)"))
         info = check_network(bar)
         where = ", ".join(x for x in (info.get("city"), info.get("country") or info.get("trace_loc")) if x)
         isp = info.get("asOrganization")
@@ -1032,18 +998,18 @@ def main():
         bar.print(dim("  " + "  |  ".join(parts)))
         bar.print()
 
-        pg, jt, loss = measure_ping(bar, cfg["pings"])
+        pg, jt, loss = measure_ping(bar)
         results.update(ping=pg, jitter=jt, loss=loss)
         bar.print(f"  {cyan('Ping')}     {pg:.0f} ms   jitter {jt:.0f} ms   lost {loss:.0f} %")
         bar.print()
 
         bar.print(f"  {green('Download')}")
-        dl, db, bd = measure_transfer(bar, "Download", download_worker, cfg, cfg["down_cap"], "42;30")
+        dl, db, bd = measure_transfer(bar, "Download", download_worker, "42;30")
         results.update(down=dl, down_bytes=db, busy_down=bd)
         bar.print()
 
         bar.print(f"  {green('Upload')}")
-        ul, ub, bu = measure_transfer(bar, "Upload", upload_worker, cfg, cfg["up_cap"], "44;97")
+        ul, ub, bu = measure_transfer(bar, "Upload", upload_worker, "44;97")
         results.update(up=ul, up_bytes=ub, busy_up=bu)
         bar.print()
     except KeyboardInterrupt:
@@ -1055,11 +1021,11 @@ def main():
     except Exception as e:
         bar.stop()
         if results:
-            report(results, mode, info)
+            report(results, info)
         return show_problem(classify(e))
 
     bar.stop()
-    report(results, mode, info)
+    report(results, info)
     return 0
 
 

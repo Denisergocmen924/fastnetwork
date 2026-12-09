@@ -14,7 +14,7 @@ wins; then fix this file.
 - **Name:** fastnetwork. **License:** MIT. **Repo:** github.com/Denisergocmen924/fastnetwork
 - **What it is:** a terminal internet tool, a single Python 3 file, standard library only.
 - **Two jobs:**
-  1. `fastnetwork` / `fastnetwork --mobile`: a speed test that also **explains why the
+  1. `fastnetwork`: a speed test that also **explains why the
      network is bad** (bufferbloat, jitter, loss, login pages, DNS, blocked servers) and
      says what works on it (video calls, 4K, games...).
   2. `fastnetwork --ping`: answers only **"Do I have internet?"**, usually in under 1 second
@@ -63,18 +63,16 @@ copying the file to `/usr/local/bin/fastnetwork`.
 
 | Invocation | Behavior |
 |---|---|
-| `fastnetwork` | normal speed test, about 25 s |
-| `fastnetwork --mobile` or `-m` | small test, up to about 13 MB |
+| `fastnetwork` | speed test, about 25 s |
 | `fastnetwork --ping` or `-p` | "do I have internet?" check, usually under 1 s (up to 11 s on problems) |
 | `fastnetwork --help` or `-h` | help text (checked first; wins over everything) |
 
 Parsing rules in `main()`, in this order:
 1. Any arg equal to `-h`/`--help` -> print `help_text()`, return 0.
-2. Any arg not in `{--mobile, -m, --ping, -p}` -> `WRONG_OPTION` (exit 10), detail lists the bad args.
-3. `--ping`/`-p` mixed with anything else (even `--ping --ping`) -> `WRONG_OPTION` with
-   detail "--ping cannot be used with other options".
-4. Otherwise: if `args == ["--ping"]` or `["-p"]` -> `run_ping()`. Else mode is `"mobile"`
-   if any args are present (the only remaining arg type is `--mobile`/`-m`), else `"normal"`.
+2. Any arg not in `{--ping, -p}` -> `WRONG_OPTION` (exit 10), detail lists the bad args.
+3. More than one arg (`--ping --ping`, `--ping -p`) -> `WRONG_OPTION` with detail
+   "Use --ping only once.".
+4. Otherwise: one arg -> `run_ping()`; no args -> the speed test.
 
 Environment variables:
 - `FASTNETWORK_SERVER` - override the speed test base URL (default
@@ -110,7 +108,8 @@ produces 7, 8, 9.
 ## 6. Code map (order of sections in the file)
 
 1. **Settings:** `SERVER`, `PORTAL_CHECK`, `HEADERS` (User-Agent `fastnetwork/1.0`),
-   `CHUNK = 64 KiB`, `MODES`, `PROBLEMS`, `EXIT_CANCELLED`.
+   `CHUNK = 64 KiB`, test constants (`PINGS`, `CONNS`, `SECONDS`, `WARMUP`, `DOWN_REQ`,
+   `UP_REQ`, `SNDBUF`), `PROBLEMS`, `EXIT_CANCELLED`.
 2. **Colors:** `COLOR`, `paint`, `bold/dim/green/yellow/red/cyan`.
 3. **`BottomBar`:** fixed status line at the bottom of the terminal.
 4. **Errors:** `Problem(key, detail)`, `HttpError(status)`, `classify(exception) -> Problem`.
@@ -131,29 +130,24 @@ The word "ping" means two different things:
 - **`--ping` mode** (`run_ping`, `gather_evidence`...): the connectivity check. It is not
   related to latency measurement and does not use `ping(conn)`.
 
-## 7. Speed test flow (normal and `--mobile`)
+## 7. Speed test flow
 
 `main()` -> `bar.start()` -> `check_network` -> print server info line -> `measure_ping` ->
 `measure_transfer` (download) -> `measure_transfer` (upload) -> `bar.stop()` -> `report`.
 
-### Settings per mode (`MODES`)
+### Test settings (module constants)
 
-| Key | normal | mobile |
-|---|---|---|
-| pings | 20 | 10 |
-| conns (parallel connections) | 6 | 4 |
-| seconds (time limit per direction) | 10 | 5 (stops earlier when the cap is reached) |
-| warmup (not counted) | 2.0 s | 1.0 s |
-| down_cap / up_cap (data limit) | none | 10 MB / 3 MB |
-| down_req / up_req (bytes per request) | 25 MB / 10 MB | 1 MB / 0.5 MB |
-| sndbuf (socket send buffer) | 512 KiB | 128 KiB |
+| Constant | Value |
+|---|---|
+| `PINGS` | 20 |
+| `CONNS` (parallel connections) | 6 |
+| `SECONDS` (time per direction) | 10 |
+| `WARMUP` (not counted) | 2.0 s |
+| `DOWN_REQ` / `UP_REQ` (bytes per request) | 25 MB / 10 MB |
+| `SNDBUF` (socket send buffer, upload) | 512 KiB |
 
-Mobile mode stops each direction at whichever comes first: `seconds` (5 s) or the data cap.
-So it uses up to about 13 MB (10 + 3 download/upload caps). The caps are only reached above
-about 16 Mbps down / 5 Mbps up (cap / 5 s); slower lines hit the 5 s limit and use less.
-`seconds` is also the scale of the time bar (in capped mode the bar shows the larger of
-time and data progress). Normal mode is time-based: about 12.5 MB per 10 Mbps of speed per
-direction.
+The test is time-based: about 12.5 MB per 10 Mbps of speed per direction. `SECONDS` is
+also the scale of the time bar.
 
 ### `check_network(bar)` - sequential diagnosis, returns server info dict
 
@@ -162,34 +156,34 @@ direction.
 3. `login_page()`: `GET http://connectivitycheck.gstatic.com/generate_204`; status != 204 -> `LOGIN`. Any error while checking returns False ("cannot tell; continue").
 4. `server_info()`: `GET /meta` (JSON: city, country, asOrganization, colo, clientIp...) and `GET /cdn-cgi/trace` (key=value lines, stored as `trace_<key>` with `setdefault`). 429/5xx on `/meta` raises. Errors go through `classify`; if the class is `LOST`/`BLOCKED` and HTTPS is in use, it becomes `BLOCKED` if `internet_ok()` else `NO_INTERNET`.
 
-### `measure_ping(bar, count)`
+### `measure_ping(bar)`
 
-- Opens a connection, sends one **warm-up** ping (TLS handshake, not counted), then `count` timed pings, 0.05 s apart.
+- Opens a connection, sends one **warm-up** ping (TLS handshake, not counted), then `PINGS` timed pings, 0.05 s apart.
 - `ping(conn)` = request time minus the server's own time from the `Server-Timing` header (`dur=`), floored at 0.
 - A `HttpError` aborts at once (classified). Other errors count as a lost ping and the connection is reopened.
 - Returns `(median ms, jitter ms, loss %)`. Jitter = mean absolute difference between consecutive pings. If no ping succeeded -> classified last error.
 
-### `measure_transfer(bar, label, worker, cfg, cap, color)`
+### `measure_transfer(bar, label, worker, color)`
 
-- Starts `conns` worker threads + 1 `busy_ping_worker`, all daemon threads, sharing a `threading.Event` (`stop`), a `Counter`, and an `errors` list.
-- Main loop polls every 0.05 s (0.02 s when a data cap exists) and records `(time, bytes)` samples.
-- **Warm-up skip:** measurement start = first sample at `el >= warmup` (or, in capped mode, when 25 % of the cap has arrived). Final speed = bytes after start / time after start.
+- Starts `CONNS` worker threads + 1 `busy_ping_worker`, all daemon threads, sharing a `threading.Event` (`stop`), a `Counter`, and an `errors` list.
+- Main loop polls every 0.05 s and records `(time, bytes)` samples.
+- **Warm-up skip:** measurement start = first sample at `el >= WARMUP`. Final speed = bytes after start / time after start.
 - **Live speed** = last 1.5 s window. Printed once per full second as `now` and `avg`.
-- **Stop conditions:** time limit `seconds`; or capped mode when all capped data was sent and has arrived; or an `HttpError` seen in workers (raised immediately, classified); or a stall (`t - last_move > 6`, or zero bytes after `min(seconds, 8)` s) -> `stalled(errors)`.
+- **Stop conditions:** time limit `SECONDS`; or an `HttpError` seen in workers (raised immediately, classified); or a stall (`t - last_move > 6`, or zero bytes after 8 s) -> `stalled(errors)`.
 - **`stalled(errors)`** decides the reason: last error is `BUSY`/`SECURE`/`NO_NETWORK` -> that; no route -> `NO_NETWORK`; `internet_ok()` false -> `LOST`; leftover errors -> `LOST` with type name; else `TOO_SLOW`.
 - Returns `(Mbps, bytes_sent, median busy ping or None)`.
 
 ### Workers
 
-- `download_worker`: loop of `GET /__down?bytes=<down_req>`, reads 64 KiB chunks, `counter.add(n)`. On error: record, close, wait 0.5 s, reconnect. In capped mode, when the cap is hit it blocks on `stop.wait()` instead of reading more.
-- `upload_worker`: `POST /__up` with `Content-Length = up_req`, sends `UPLOAD_DATA` (64 KiB of `os.urandom`) in chunks. Registers its socket in `counter.socks`.
+- `download_worker`: loop of `GET /__down?bytes=<DOWN_REQ>`, reads 64 KiB chunks, `counter.add(n)`. On error: record, close, wait 0.5 s, reconnect.
+- `upload_worker`: `POST /__up` with `Content-Length = UP_REQ`, sends `UPLOAD_DATA` (64 KiB of `os.urandom`) in chunks. Registers its socket in `counter.socks`.
 - `busy_ping_worker`: its own connection, a ping every 0.4 s while the transfer runs; results go to a list; the median becomes "busy ping" for that direction.
 
 ### Why upload uses socket queue depth
 
-`Counter.get()` returns bytes **really received**: `n - sum(queued(sock))`. `queued()` asks the OS how many bytes are still in the send queue: Linux `ioctl(TIOCOUTQ)`, macOS `SO_NWRITE` (`0x1024`). Without this, big socket buffers would make upload look faster than reality. On other platforms (Windows) `queued()` returns 0, so upload is likely **overstated** there. This is a known limitation. `sndbuf` (smaller in mobile mode) limits how much can sit in the queue.
+`Counter.get()` returns bytes **really received**: `n - sum(queued(sock))`. `queued()` asks the OS how many bytes are still in the send queue: Linux `ioctl(TIOCOUTQ)`, macOS `SO_NWRITE` (`0x1024`). Without this, big socket buffers would make upload look faster than reality. On other platforms (Windows) `queued()` returns 0, so upload is likely **overstated** there. This is a known limitation. `SNDBUF` limits how much can sit in the queue.
 
-### `report(results, mode, info)`
+### `report(results, info)`
 
 Prints the summary. Rating helpers use `rate(value, steps, words)`:
 
@@ -212,7 +206,7 @@ Prints the summary. Rating helpers use `rate(value, steps, words)`:
 
 Status: EXCELLENT = games and 4K; GOOD = video calls and HD; BASIC = web works; else POOR.
 Warning notes (`!`): lost pings > 0, jitter >= 30, bloat >= 100, ping >= 150, VPN suspected
-(`trace_warp != "off"` or ASN org contains "cloudflare"), mobile mode is less exact.
+(`trace_warp != "off"` or ASN org contains "cloudflare").
 If the test failed half-way, `main()` still calls `report()` with the partial results (it
 returns early when download, upload or ping is missing), then prints the problem.
 
@@ -348,7 +342,7 @@ When you change any of these, update all places:
 | New or changed problem / exit code | `PROBLEMS` (code); README exit-code table; README example script if relevant. `--help` updates itself. |
 | New or changed CLI option | `main()` parsing; `HELP` text; README Usage; `WRONG_OPTION` tip text in `PROBLEMS`; section 4 here |
 | Changed rating thresholds | `rate_*` calls in code; `HELP` "WORDS"; README "Ratings" table |
-| Changed test settings (`MODES`) | `HELP` "USAGE" and "THE TEST IS THE SAME EVERY TIME"; README intro bullet, Usage, "How the test works" table and "Data use"; section 7 here |
+| Changed test settings (constants) | `HELP` "USAGE" and "THE TEST IS THE SAME EVERY TIME"; README Usage, "How the test works" table and "Data use"; section 7 here |
 | Changed `--ping` layers or probes | code constants; `HELP` "PING CHECK"; README "Do I have internet?" section; section 8 here |
 | New "what works" check or status | `report`; README example and status table; `HELP` "STATUS" |
 
@@ -361,9 +355,9 @@ There is no automated suite. Practical checks:
 
 ```bash
 ./fastnetwork --ping; echo $?              # expect ONLINE and 0
-./fastnetwork --mobile; echo $?            # up to ~13 MB, full flow
+./fastnetwork; echo $?                     # full flow, about 25 s
 ./fastnetwork --help                       # prints help, exit 0
-./fastnetwork --ping --mobile; echo $?     # exit 10
+./fastnetwork --foo; echo $?               # unknown option -> exit 10
 unshare -rn ./fastnetwork --ping; echo $?  # no network namespace -> exit 1
 ./fastnetwork --ping | cat                 # non-TTY: no colors, no "Checking..."
 ```
@@ -398,7 +392,6 @@ Run such scripts with `python3 -I -B` and keep them outside the repo. The `-B` m
   freeze on shared Wi-Fi even when speed looks fine.
 - **Parallel connections + warm-up skip:** one TCP connection often cannot fill a fast line, and TCP
   slow start would lower the average.
-- **Mobile mode caps data, not just time:** protects metered connections (up to about 13 MB).
 - **Distinct exit codes:** scripts can react (for example, open the login page on code 4).
 - **Single file, stdlib only:** easy to install (`curl` into `/usr/local/bin`), audit and share.
 
@@ -425,9 +418,7 @@ Run such scripts with `python3 -I -B` and keep them outside the repo. The `-B` m
 - "Does `--ping` use data?" A few KB.
 - "How long does `--ping` take?" Usually under 1 second when online. Up to 11 seconds when
   there is a problem, because it waits for slow answers and checks twice.
-- "How long and how much data is `--mobile`?" Each direction stops after 5 s or at its cap
-  (10 MB down, 3 MB up), whichever comes first: up to about 13 MB in total.
-- "How much data does the normal test use?" About 12.5 MB per 10 Mbps per direction (10 s each).
+- "How much data does the test use?" About 12.5 MB per 10 Mbps per direction (10 s each).
 - "Why is upload lower or higher than other tools?" It counts bytes the server received, not bytes handed to
   the OS (Linux/macOS).
 - "Why is Busy ping much higher than Ping?" Bufferbloat: the router queues traffic under load, so calls lag

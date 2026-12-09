@@ -9,7 +9,7 @@ One file. No dependencies. Just Python 3.
 
 ```
 $ fastnetwork
-fastnetwork  (normal test)
+fastnetwork  (speed test)
   Example ISP  |  Istanbul, TR  |  server IST  |  IP 203.0.113.42
 
   Ping     18 ms   jitter 3 ms   lost 0 %
@@ -63,7 +63,6 @@ and stop. `fastnetwork` tries to answer the question you actually have:
 - **It tells you what works.** Video calls, 4K video, online games and more,
   based on the results.
 - **It runs the same test every time,** so you can compare places.
-- **It has a mobile data mode** that uses up to about 13 MB.
 - **It needs nothing to install.** One Python file, standard library only.
 
 ## Install
@@ -94,13 +93,10 @@ sudo rm /usr/local/bin/fastnetwork
 ## Usage
 
 ```bash
-fastnetwork            # full test, about 25 seconds
-fastnetwork --mobile   # small test for mobile data, up to about 13 MB
+fastnetwork            # speed test, about 25 seconds
 fastnetwork --ping     # only answers "do I have internet?", usually under 1 second
 fastnetwork --help     # explains every result in simple English
 ```
-
-`--ping` cannot be used together with other options.
 
 ## Do I have internet? (`--ping`)
 
@@ -206,7 +202,7 @@ The exit code is different for each problem, so you can use it in scripts.
 Example:
 
 ```bash
-fastnetwork --mobile
+fastnetwork --ping
 case $? in
   0) echo "Network is OK" ;;
   4) xdg-open http://neverssl.com ;;   # open the Wi-Fi login page
@@ -218,18 +214,18 @@ esac
 
 The test is the same every time:
 
-| Step | Normal | `--mobile` |
-|---|---|---|
-| 1. Check the network | network → DNS → Wi-Fi login page → test server | same |
-| 2. Ping | 20 times | 10 times |
-| 3. Download | 10 seconds, 6 connections | 5 seconds, max 10 MB, 4 connections |
-| 4. Upload | 10 seconds, 6 connections | 5 seconds, max 3 MB, 4 connections |
+| Step | What it does |
+|---|---|
+| 1. Check the network | network → DNS → Wi-Fi login page → test server |
+| 2. Ping | 20 times |
+| 3. Download | 10 seconds, 6 connections |
+| 4. Upload | 10 seconds, 6 connections |
 
 Some details about accuracy:
 
 - **Parallel connections.** One connection often cannot use the full speed of a fast line, so the test uses several at once.
 - **Warm-up is not counted.** TCP connections start slowly. The first 2 seconds
-  (1 second or the first 25 % of the data in mobile mode) are left out of the result.
+  of the download and of the upload are left out of the result.
 - **Upload is counted when the server receives it,** not when it leaves the program.
   On Linux and macOS, `fastnetwork` asks the operating system how many bytes are
   still waiting to be sent and subtracts them. Without this, upload speeds
@@ -244,13 +240,8 @@ Some details about accuracy:
   `http://connectivitycheck.gstatic.com/generate_204`. A normal network
   answers `204 No Content`. A login page answers with something else.
 
-**Data use:** in a normal test, every 10 Mbps of speed uses about 12.5 MB
-(10 seconds of data). So a 100 Mbps download and a 100 Mbps upload use about
-250 MB together. Use `--mobile` on mobile data.
-`--mobile` stops each part after 5 seconds, or earlier when its data limit
-(10 MB download, 3 MB upload) is reached. So it uses about 13 MB on fast
-connections and less on slow ones.
-`--mobile` is shorter, so its results are a little less exact on very fast connections.
+**Data use:** every 10 Mbps of speed uses about 12.5 MB (10 seconds of data).
+So a 100 Mbps download and a 100 Mbps upload use about 250 MB together.
 
 ## Test server
 
