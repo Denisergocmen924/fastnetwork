@@ -184,7 +184,7 @@ The test is the same every time:
 
 | Step | What it does |
 |---|---|
-| 1. Check the network | network → DNS → Wi-Fi login page → test server |
+| 1. Check the network | the same checks as `--ping`, then the test server |
 | 2. Ping | 20 times |
 | 3. Download | 10 seconds, 6 connections |
 | 4. Upload | 10 seconds, 6 connections |
@@ -204,9 +204,9 @@ Some details about accuracy:
   because it includes the TLS handshake.
 - **Busy ping** is measured on a separate connection every 0.4 seconds
   while the download and upload tests are running.
-- **Wi-Fi login pages** are found by asking
-  `http://connectivitycheck.gstatic.com/generate_204`. A normal network
-  answers `204 No Content`. A login page answers with something else.
+- **Wi-Fi login pages** are found the same way as in `--ping`: the Google,
+  Cloudflare and Apple test pages must give their exact answer (for example
+  `204 No Content`). A login page answers with something else.
 
 **Data use:** every 10 Mbps of speed uses about 12.5 MB (10 seconds of data).
 So a 100 Mbps download and a 100 Mbps upload use about 250 MB together.

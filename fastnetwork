@@ -8,24 +8,17 @@ import errno
 import http.client
 import json
 import os
-import queue
-import shutil
 import signal
 import socket
 import ssl
-import statistics
-import struct
 import sys
 import threading
 import time
-from collections import namedtuple
-from urllib.parse import urlsplit
 
 # ----------------------------------------------------------------------------
 # Settings (the test is the same every time)
 # ----------------------------------------------------------------------------
-SERVER = os.environ.get("FASTNETWORK_SERVER", "https://speed.cloudflare.com")
-PORTAL_CHECK = ("connectivitycheck.gstatic.com", "/generate_204")
+SERVER = os.environ.get("FASTNETWORK_SERVER") or "https://speed.cloudflare.com"
 HEADERS = {"User-Agent": "fastnetwork/1.0"}
 CHUNK = 64 * 1024
 
@@ -93,17 +86,23 @@ def cyan(t): return paint("36", t)
 # ----------------------------------------------------------------------------
 # Status bar fixed at the bottom of the terminal (same method as apt)
 # ----------------------------------------------------------------------------
+def term_size():
+    try:
+        return os.get_terminal_size()
+    except OSError:
+        return os.terminal_size((80, 24))
+
+
 class BottomBar:
+    # Only the main thread writes to the terminal, so no lock is needed.
     def __init__(self):
         self.on = False
         self.rows = 0
-        self.last = None
-        self.lock = threading.Lock()
 
     def start(self):
         if not sys.stdout.isatty():
             return
-        cols, rows = shutil.get_terminal_size((80, 24))
+        cols, rows = term_size()
         if rows < 5 or cols < 40:
             return  # terminal too small: no bar, plain text only
         self.rows = rows
@@ -111,50 +110,34 @@ class BottomBar:
         sys.stdout.write("\n\0337\033[1;%dr\0338\033[1A\033[?25l" % (rows - 1))
         sys.stdout.flush()
         self.on = True
-        try:
-            signal.signal(signal.SIGWINCH, self._resized)
-        except (AttributeError, ValueError):
-            pass
-
-    def _resized(self, *_):
-        with self.lock:
-            if not self.on:
-                return
-            self.rows = shutil.get_terminal_size((80, 24)).lines
-            sys.stdout.write("\0337\033[1;%dr\0338" % (self.rows - 1))
-            sys.stdout.flush()
-        if self.last:
-            self.draw(*self.last)
 
     def draw(self, percent, label, text, color="42;30"):
-        self.last = (percent, label, text, color)
         if not self.on:
             return
-        with self.lock:
-            cols = shutil.get_terminal_size((80, 24)).columns
-            left = f"{label}: [{int(percent):3d}%]"
-            right = f" {text}"
-            width = cols - len(left) - len(right) - 4
-            bar = ""
-            if width >= 10:
-                full = int(width * min(max(percent, 0), 100) / 100)
-                bar = " [" + "#" * full + "." * (width - full) + "]"
-            line = f"\033[{color}m{left}\033[0m{bar}\033[1m{right}\033[0m"
-            sys.stdout.write("\0337\033[%d;1H\033[2K%s\0338" % (self.rows, line))
-            sys.stdout.flush()
+        cols, rows = term_size()
+        if rows != self.rows:  # the terminal was resized: move the scroll area
+            self.rows = rows
+            sys.stdout.write("\0337\033[1;%dr\0338" % (rows - 1))
+        left = f"{label}: [{int(percent):3d}%]"
+        right = f" {text}"
+        width = cols - len(left) - len(right) - 4
+        bar = ""
+        if width >= 10:
+            full = int(width * min(max(percent, 0), 100) / 100)
+            bar = " [" + "#" * full + "." * (width - full) + "]"
+        line = f"\033[{color}m{left}\033[0m{bar}\033[1m{right}\033[0m"
+        sys.stdout.write("\0337\033[%d;1H\033[2K%s\0338" % (self.rows, line))
+        sys.stdout.flush()
 
     def print(self, text=""):
-        with self.lock:
-            sys.stdout.write(text + "\n")
-            sys.stdout.flush()
+        print(text, flush=True)
 
     def stop(self):
-        with self.lock:
-            if not self.on:
-                return
-            sys.stdout.write("\0337\033[r\0338\0337\033[%d;1H\033[2K\0338\033[?25h" % self.rows)
-            sys.stdout.flush()
-            self.on = False
+        if not self.on:
+            return
+        sys.stdout.write("\0337\033[r\0338\0337\033[%d;1H\033[2K\0338\033[?25h" % self.rows)
+        sys.stdout.flush()
+        self.on = False
 
 
 # ----------------------------------------------------------------------------
@@ -200,17 +183,25 @@ def classify(e):
 # ----------------------------------------------------------------------------
 # Network helpers
 # ----------------------------------------------------------------------------
-_u = urlsplit(SERVER)
-HOST, PORT, PATH = _u.hostname, _u.port, _u.path.rstrip("/")
-HTTPS = _u.scheme == "https"
-SSL_CTX = ssl.create_default_context() if HTTPS else None
+# SERVER is "https://host[:port][/path]". Plain HTTP only when it starts with "http://".
+HTTPS = not SERVER.lower().startswith("http://")
+HOST, _, PATH = SERVER.split("://", 1)[-1].partition("/")  # HOST may end with ":port"
+PATH = ("/" + PATH).rstrip("/")
+SSL_CTX = ssl.create_default_context()
+
+# Public servers that are reached by IP address, without DNS. Cloudflare first.
+IP_ANCHORS = (
+    (socket.AF_INET, "1.1.1.1"), (socket.AF_INET6, "2606:4700:4700::1111"),
+    (socket.AF_INET, "8.8.8.8"), (socket.AF_INET6, "2001:4860:4860::8888"),
+    (socket.AF_INET, "9.9.9.9"), (socket.AF_INET6, "2620:fe::fe"),
+)
 
 
 def connect(timeout=10, sndbuf=None):
     if HTTPS:
-        c = http.client.HTTPSConnection(HOST, PORT, timeout=timeout, context=SSL_CTX)
+        c = http.client.HTTPSConnection(HOST, timeout=timeout, context=SSL_CTX)
     else:
-        c = http.client.HTTPConnection(HOST, PORT, timeout=timeout)
+        c = http.client.HTTPConnection(HOST, timeout=timeout)
     c.connect()
     if sndbuf:
         # Limit the send buffer, so only a little data waits in it (see queued).
@@ -228,7 +219,7 @@ def close(c):
 
 def has_route():
     """Is there any network at all? (No packet is sent.)"""
-    for fam, ip in ((socket.AF_INET, "1.1.1.1"), (socket.AF_INET6, "2606:4700:4700::1111")):
+    for fam, ip in IP_ANCHORS[:2]:
         try:
             with socket.socket(fam, socket.SOCK_DGRAM) as s:
                 s.connect((ip, 53))
@@ -250,42 +241,14 @@ def tcp_time(fam, addr, timeout=3):
         return None
 
 
-def tcp_ok(fam, addr, timeout=3):
-    return tcp_time(fam, addr, timeout) is not None
-
-
 def internet_ok():
     """Can we reach the internet by IP address (without DNS)?"""
-    return (tcp_ok(socket.AF_INET, ("1.1.1.1", 443))
-            or tcp_ok(socket.AF_INET6, ("2606:4700:4700::1111", 443)))
+    return any(tcp_time(fam, (ip, 443)) is not None for fam, ip in IP_ANCHORS[:2])
 
 
-def dns_ok(host, timeout=5):
-    box = {}
-
-    def run():
-        try:
-            box["ok"] = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        except Exception:
-            pass
-
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-    t.join(timeout)
-    return "ok" in box
-
-
-def login_page():
-    """Wi-Fi login pages change this answer (it should be 204 No Content)."""
-    try:
-        c = http.client.HTTPConnection(PORTAL_CHECK[0], 80, timeout=5)
-        c.request("GET", PORTAL_CHECK[1], headers=HEADERS)
-        r = c.getresponse()
-        r.read(4096)
-        c.close()
-        return r.status != 204
-    except Exception:
-        return False  # cannot tell; continue
+def dns_ok(host):
+    """True when the name is found; an error when not. race() limits the time."""
+    return bool(socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM))
 
 
 def get(conn, path):
@@ -303,7 +266,9 @@ def server_info():
         info = {}
         try:
             _, body = get(conn, "/meta")
-            info = json.loads(body)
+            data = json.loads(body)
+            if isinstance(data, dict):
+                info = data
         except (ValueError, HttpError) as e:
             if isinstance(e, HttpError) and (e.status == 429 or e.status >= 500):
                 raise
@@ -339,7 +304,8 @@ def queued(sock):
         if sys.platform.startswith("linux"):
             import fcntl
             import termios
-            return struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, b"\0" * 4))[0]
+            out = fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, b"\0" * 4)
+            return int.from_bytes(out, sys.byteorder, signed=True)
         if sys.platform == "darwin":
             return sock.getsockopt(socket.SOL_SOCKET, 0x1024)  # SO_NWRITE
     except Exception:
@@ -367,6 +333,12 @@ class Counter:
         for s in list(self.socks):
             n -= queued(s)
         return max(n, 0)
+
+
+def median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return (xs[n // 2] + xs[(n - 1) // 2]) / 2
 
 
 def mbps(nbytes, seconds):
@@ -471,16 +443,13 @@ def busy_ping_worker(stop, results):
 # Test steps
 # ----------------------------------------------------------------------------
 def check_network(bar):
+    """The same check as --ping, then the test server."""
     bar.draw(0, "Checking", "network...", "43;30")
-    if not has_route():
-        raise Problem("NO_NETWORK")
-    bar.draw(20, "Checking", "DNS...", "43;30")
-    if not dns_ok(HOST):
-        raise Problem("DNS") if internet_ok() else Problem("NO_INTERNET")
-    bar.draw(40, "Checking", "Wi-Fi login page...", "43;30")
-    if login_page():
-        raise Problem("LOGIN")
-    bar.draw(70, "Checking", "test server...", "43;30")
+    _, problem, _ = check_online()
+    # Other problems (blocked, HTTPS) are decided by the test server itself.
+    if problem and problem.key in ("NO_NETWORK", "NO_INTERNET", "DNS", "LOGIN"):
+        raise problem
+    bar.draw(50, "Checking", "test server...", "43;30")
     try:
         info = server_info()
     except Exception as e:
@@ -513,8 +482,10 @@ def measure_ping(bar):
     close(conn)
     if not times:
         raise classify(last_err) if last_err else Problem("LOST")
-    jitter = statistics.mean(abs(a - b) for a, b in zip(times, times[1:])) if len(times) > 1 else 0.0
-    return statistics.median(times), jitter, fails / PINGS * 100
+    jitter = 0.0
+    if len(times) > 1:  # mean change from one ping to the next
+        jitter = sum(abs(a - b) for a, b in zip(times, times[1:])) / (len(times) - 1)
+    return median(times), jitter, fails / PINGS * 100
 
 
 def stalled(errors):
@@ -590,7 +561,7 @@ def measure_transfer(bar, label, worker, color):
     if not result:
         result = mbps(counter.get(), time.monotonic() - t0)
     bar.draw(100, label, fmt_speed(result), color)
-    return result, counter.sent(), (statistics.median(busy) if busy else None)
+    return result, counter.sent(), (median(busy) if busy else None)
 
 
 # ----------------------------------------------------------------------------
@@ -611,21 +582,16 @@ def measure_transfer(bar, label, worker, color):
 # TCP port 443 is used instead of ICMP: many public networks block ICMP, and
 # ICMP needs root on some systems.
 # ----------------------------------------------------------------------------
-IP_ANCHORS = (
-    (socket.AF_INET, "1.1.1.1"), (socket.AF_INET, "8.8.8.8"), (socket.AF_INET, "9.9.9.9"),
-    (socket.AF_INET6, "2606:4700:4700::1111"), (socket.AF_INET6, "2001:4860:4860::8888"),
-    (socket.AF_INET6, "2620:fe::fe"),
-)
 DNS_NAMES = ("connectivitycheck.gstatic.com", "cp.cloudflare.com", "captive.apple.com")
 
-# A page "passes" when it gives this exact status (and this text, if set).
-Probe = namedtuple("Probe", "name https host path status text")
+# (https, host, path, status, text): a page "passes" when it gives this exact
+# status (and this text, if set).
 WEB_PROBES = (
-    Probe("Google", False, "connectivitycheck.gstatic.com", "/generate_204", 204, None),
-    Probe("Cloudflare", False, "cp.cloudflare.com", "/generate_204", 204, None),
-    Probe("Apple", False, "captive.apple.com", "/hotspot-detect.html", 200, b"Success"),
-    Probe("Google", True, "www.gstatic.com", "/generate_204", 204, None),
-    Probe("Cloudflare", True, "cp.cloudflare.com", "/generate_204", 204, None),
+    (False, "connectivitycheck.gstatic.com", "/generate_204", 204, None),   # Google
+    (False, "cp.cloudflare.com", "/generate_204", 204, None),               # Cloudflare
+    (False, "captive.apple.com", "/hotspot-detect.html", 200, b"Success"),  # Apple
+    (True, "www.gstatic.com", "/generate_204", 204, None),                  # Google
+    (True, "cp.cloudflare.com", "/generate_204", 204, None),                # Cloudflare
 )
 PING_TIMEOUT = 4  # seconds for the slowest check; most answers come in under 0.3
 
@@ -634,18 +600,19 @@ def web_probe(p, ctx):
     """One page check. Returns (state, ms, error).
     state: 'ok' (exact answer), 'portal' (a different answer: login page?),
            'fail' (no answer, or the server had an error)."""
+    https, host, path, status, text = p
     t = time.perf_counter()
     c = None
     try:
-        if p.https:
-            c = http.client.HTTPSConnection(p.host, timeout=PING_TIMEOUT, context=ctx)
+        if https:
+            c = http.client.HTTPSConnection(host, timeout=PING_TIMEOUT, context=ctx)
         else:
-            c = http.client.HTTPConnection(p.host, timeout=PING_TIMEOUT)
-        c.request("GET", p.path, headers=HEADERS)
+            c = http.client.HTTPConnection(host, timeout=PING_TIMEOUT)
+        c.request("GET", path, headers=HEADERS)
         r = c.getresponse()
         body = r.read(4096)
         ms = (time.perf_counter() - t) * 1000
-        if r.status == p.status and (p.text is None or p.text in body):
+        if r.status == status and (text is None or text in body):
             return ("ok", ms, None)
         if r.status == 429 or r.status >= 500:
             return ("fail", ms, HttpError(r.status))  # their problem, not a login page
@@ -659,35 +626,36 @@ def web_probe(p, ctx):
 def race(tasks, timeout, enough=lambda results: False):
     """Run all tasks at the same time. Returns [(key, value)] in finish order.
     Stops early when enough(results) is True, or after `timeout` seconds."""
-    q = queue.Queue()
+    results, changed = [], threading.Condition()
 
     def run(key, fn):
         try:
-            q.put((key, fn()))
+            v = fn()
         except Exception as e:  # a task must never crash the test
-            q.put((key, e))
+            v = e
+        with changed:
+            results.append((key, v))
+            changed.notify()
 
     for key, fn in tasks:
         threading.Thread(target=run, args=(key, fn), daemon=True).start()
-    results, deadline = [], time.monotonic() + timeout
-    while len(results) < len(tasks):
-        try:
-            results.append(q.get(timeout=max(deadline - time.monotonic(), 0)))
-        except queue.Empty:
-            break
-        if enough(results):
-            break
-    return results
+    deadline = time.monotonic() + timeout
+    with changed:
+        while len(results) < len(tasks) and not enough(results):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            changed.wait(left)
+        return list(results)  # a copy: late tasks may still add to `results`
 
 
 def gather_evidence():
     """Ask all layers at the same time. Total time = the slowest layer."""
     if not has_route():
         return {"route": False, "ip": [], "dns": [], "web": []}
-    ctx = SSL_CTX or ssl.create_default_context()
     tasks = [(("ip", ip), lambda f=fam, a=ip: tcp_time(f, (a, 443), 3)) for fam, ip in IP_ANCHORS]
-    tasks += [(("dns", h), lambda h=h: dns_ok(h, PING_TIMEOUT)) for h in DNS_NAMES]
-    tasks += [(("web", p), lambda p=p: web_probe(p, ctx)) for p in WEB_PROBES]
+    tasks += [(("dns", h), lambda h=h: dns_ok(h)) for h in DNS_NAMES]
+    tasks += [(("web", p[0]), lambda p=p: web_probe(p, SSL_CTX)) for p in WEB_PROBES]
 
     def enough(rs):  # happy path: every layer has one good answer, no need to wait more
         have = set()
@@ -697,7 +665,7 @@ def gather_evidence():
             elif kind == "dns" and v is True:
                 have.add("dns")
             elif kind == "web" and isinstance(v, tuple) and v[0] == "ok":
-                have.add("https" if who.https else "http")
+                have.add("https" if who else "http")
         return len(have) == 4
 
     ev = {"route": True, "ip": [], "dns": [], "web": []}
@@ -707,7 +675,7 @@ def gather_evidence():
         elif kind == "dns" and v is True:
             ev["dns"].append(who)
         elif kind == "web" and isinstance(v, tuple):
-            ev["web"].append((who, v))
+            ev["web"].append((who, v))  # (https, (state, ms, error))
     ev["ip"].sort()
     return ev
 
@@ -719,7 +687,7 @@ def diagnose(ev):
     web = ev["web"]
     # 1. A real, exact web answer means we are online. Nothing else can fake it.
     if any(r[0] == "ok" for _, r in web):
-        https = [r for p, r in web if p.https]
+        https = [r for is_https, r in web if is_https]
         if not any(r[0] == "ok" for r in https):
             bad = next((r[2] for r in https if isinstance(r[2], ssl.SSLError)), None)
             if bad:  # web works but secure connections break: clock or traffic changes
@@ -738,6 +706,19 @@ def diagnose(ev):
     return Problem("BLOCKED", type(errs[0]).__name__ if errs else "no answer"), []
 
 
+def check_online():
+    """The --ping check, also used before the speed test.
+    Returns (evidence, problem, notes); problem is None when online."""
+    for attempt in range(2):
+        ev = gather_evidence()
+        problem, notes = diagnose(ev)
+        # One more try for problems that can be a short glitch. Not for a missing
+        # network or a login page: those do not fix themselves in one second.
+        if problem is None or problem.key in ("NO_NETWORK", "LOGIN") or attempt == 1:
+            return ev, problem, notes
+        time.sleep(1)
+
+
 def show_checks(ev):
     ok, bad, warn, skip = green("OK  "), red("FAIL"), yellow("WARN"), dim("--  ")
 
@@ -745,7 +726,7 @@ def show_checks(ev):
         print(f"  {name:<12}{tag}  {text}")
 
     def web_row(name, https, ok_text):
-        rs = [r for p, r in ev["web"] if p.https == https]
+        rs = [r for is_https, r in ev["web"] if is_https == https]
         if any(r[0] == "ok" for r in rs):
             return row(name, ok, ok_text)
         if any(r[0] == "portal" for r in rs):
@@ -772,14 +753,7 @@ def run_ping():
     if sys.stdout.isatty():
         print(dim("  Checking..."))
     print()
-    for attempt in range(2):
-        ev = gather_evidence()
-        problem, notes = diagnose(ev)
-        # One more try for problems that can be a short glitch. Not for a missing
-        # network or a login page: those do not fix themselves in one second.
-        if problem is None or problem.key in ("NO_NETWORK", "LOGIN") or attempt == 1:
-            break
-        time.sleep(1)
+    ev, problem, notes = check_online()
     show_checks(ev)
     line = "-" * 52
     print(line)
@@ -849,7 +823,7 @@ PING CHECK (--ping)
   Exit code 0 = online. Other codes are listed below.
 
 THE TEST IS THE SAME EVERY TIME
-  1. Check the network (Wi-Fi, DNS, login page, test server)
+  1. Check the network (the same checks as --ping, then the test server)
   2. Ping: 20 times
   3. Download: 10 seconds
   4. Upload: 10 seconds

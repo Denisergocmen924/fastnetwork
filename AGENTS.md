@@ -13,6 +13,9 @@ one of two modes:
 
 `-h` / `--help` prints `help_text()`.
 
+Imports: `errno`, `http.client`, `json`, `os`, `signal`, `socket`, `ssl`, `sys`,
+`threading`, `time`; on Linux also `fcntl` and `termios`, imported inside `queued()`.
+
 ```
 fastnetwork     the program
 README.md       user documentation
@@ -25,20 +28,21 @@ docs/demo.gif   demo used in the README
 
 | Section | Contents |
 |---|---|
-| Settings | `SERVER`, `PORTAL_CHECK`, `HEADERS`, `CHUNK` (64 KiB), test constants, `PROBLEMS`, `EXIT_CANCELLED` |
+| Settings | `SERVER`, `HEADERS`, `CHUNK` (64 KiB), test constants, `PROBLEMS`, `EXIT_CANCELLED` |
 | Colors | `COLOR` (off if stdout is not a TTY or `NO_COLOR` is set), `paint`, `bold/dim/green/yellow/red/cyan` |
-| Status bar | `BottomBar` |
+| Status bar | `term_size`, `BottomBar` |
 | Errors | `Problem(key, detail)`, `HttpError(status)`, `classify(e)` |
-| Network helpers | `HOST/PORT/PATH/HTTPS/SSL_CTX` (from `SERVER`), `connect`, `close`, `has_route`, `tcp_time`, `tcp_ok`, `internet_ok`, `dns_ok`, `login_page`, `get`, `server_info`, `ping`, `queued`, `Counter`, `mbps`, `fmt_speed` |
+| Network helpers | `HTTPS/HOST/PATH/SSL_CTX` (from `SERVER`), `IP_ANCHORS`, `connect`, `close`, `has_route`, `tcp_time`, `internet_ok`, `dns_ok`, `get`, `server_info`, `ping`, `queued`, `Counter`, `median`, `mbps`, `fmt_speed` |
 | Workers | `download_worker`, `upload_worker` (`UPLOAD_DATA`), `busy_ping_worker` |
 | Test steps | `check_network`, `measure_ping`, `stalled`, `measure_transfer` |
-| Ping mode | `IP_ANCHORS`, `DNS_NAMES`, `Probe`, `WEB_PROBES`, `PING_TIMEOUT`, `web_probe`, `race`, `gather_evidence`, `diagnose`, `show_checks`, `run_ping` |
+| Ping mode | `DNS_NAMES`, `WEB_PROBES`, `PING_TIMEOUT`, `web_probe`, `race`, `gather_evidence`, `diagnose`, `check_online`, `show_checks`, `run_ping` |
 | Results | `report`, `show_problem` |
 | Entry | `HELP`, `help_text`, `main`, `__main__` guard |
 
 "Ping" has two meanings: `ping(conn)` / `measure_ping` is the speed test's HTTP round
 trip; `run_ping` and the rest of "Ping mode" is the connectivity check, which never
-calls `ping(conn)`.
+calls `ping(conn)`. The speed test also runs that check first (`check_network` calls
+`check_online`).
 
 ## Errors and exit codes
 
@@ -118,24 +122,30 @@ cursor, exit 130) and `BrokenPipeError` (stdout goes to `/dev/null`, exit 0).
 | `GET /meta` | JSON: `clientIp`, `asOrganization`, `colo`, `city`, `country` |
 | `GET /cdn-cgi/trace` | `key=value` lines, stored as `trace_<key>` (fallback for location, colo, IP) |
 
-`connect(timeout, sndbuf)` opens an `http.client` connection to `HOST:PORT`
-(HTTPS with `SSL_CTX`, or plain HTTP when `SERVER` is `http://`). `get(conn, path)`
-raises `HttpError` for any status other than 200.
+`SERVER` is split by hand: `HTTPS` is true unless it starts with `http://` (any case); `HOST` is the
+part after `://` up to the first `/` (it may end with `:port`, which `http.client`
+reads); `PATH` is the rest without a trailing `/`. An empty `FASTNETWORK_SERVER` means
+the default. `SSL_CTX` is always made (the web checks need it too).
+
+`connect(timeout, sndbuf)` opens an `http.client` connection to `HOST`
+(HTTPS with `SSL_CTX`, or plain HTTP). `get(conn, path)` raises `HttpError` for any
+status other than 200.
 
 ### check_network(bar)
 
-Runs in order and raises a `Problem` at the first failure:
+1. `check_online()`: the `--ping` check (see Ping mode), with its retry. A result of
+   `NO_NETWORK`, `NO_INTERNET`, `DNS` or `LOGIN` is raised. Other results (`BLOCKED`,
+   `SECURE`) are not: the test server decides them in step 2.
+2. `server_info()`: `/meta`, then `/cdn-cgi/trace`, on one connection. 429/5xx on `/meta`
+   raises; other HTTP errors, bad JSON and JSON that is not an object are ignored.
+   Errors are classified; with HTTPS, `LOST`/`BLOCKED` becomes `BLOCKED` if
+   `internet_ok()` (TCP 443 to the first two `IP_ANCHORS`), else `NO_INTERNET`.
 
-1. `has_route()`: UDP `connect()` to `1.1.1.1:53`, then `[2606:4700:4700::1111]:53`.
-   No packet is sent. Fails: `NO_NETWORK`.
-2. `dns_ok(HOST)`: `getaddrinfo` in a daemon thread, joined with a 5 s timeout.
-   Fails: `DNS` if `internet_ok()` (TCP 443 to `1.1.1.1` or `2606:4700:4700::1111`),
-   else `NO_INTERNET`.
-3. `login_page()`: `GET http://connectivitycheck.gstatic.com/generate_204`. Any status
-   other than 204: `LOGIN`. An error returns False and the test continues.
-4. `server_info()`: `/meta`, then `/cdn-cgi/trace`, on one connection. 429/5xx on `/meta`
-   raises; other HTTP errors and bad JSON are ignored. Errors are classified; with HTTPS,
-   `LOST`/`BLOCKED` becomes `BLOCKED` if `internet_ok()`, else `NO_INTERNET`.
+Because of step 1, the speed test needs internet access even when `FASTNETWORK_SERVER`
+points to a server on the local network.
+
+The real `/meta` currently answers 403 for this client, so on the real server the line
+usually comes from the trace fallback (country, colo, IP; no ISP and no city).
 
 It returns the info dict. `main()` prints `ISP | city, country | server COLO | IP ...`
 from it.
@@ -147,8 +157,9 @@ from it.
 - `PINGS` pings, 0.05 s apart. `ping(conn)` = request time minus the `dur=` value of the
   `Server-Timing` header, at least 0.
 - `HttpError`: raised at once (classified). Other errors: one lost ping, new connection.
-- Returns `(median, jitter, loss %)`. Jitter = mean absolute difference of consecutive
-  pings. No successful ping: the last error, classified.
+- Returns `(median, jitter, loss %)` (`median()` is a small helper, not `statistics`).
+  Jitter = mean absolute difference of consecutive pings. No successful ping: the last
+  error, classified.
 
 ### measure_transfer(bar, label, worker, color)
 
@@ -194,8 +205,8 @@ lines. Missing values are skipped. `fmt_speed` prints Gbps from 1000 Mbps.
 
 ## Ping mode
 
-`run_ping()` -> `gather_evidence()` -> `diagnose(ev)` -> (retry) -> `show_checks(ev)` ->
-`Status: ONLINE ...` or `show_problem`.
+`run_ping()` -> `check_online()` (`gather_evidence()` -> `diagnose(ev)` -> retry) ->
+`show_checks(ev)` -> `Status: ONLINE ...` or `show_problem`.
 
 ### gather_evidence()
 
@@ -204,11 +215,14 @@ with empty lists. Otherwise all tasks start together through `race()`:
 
 | Layer | Task | Targets |
 |---|---|---|
-| Internet | `tcp_time(fam, (ip, 443), 3)` | `IP_ANCHORS`: `1.1.1.1`, `8.8.8.8`, `9.9.9.9`, `2606:4700:4700::1111`, `2001:4860:4860::8888`, `2620:fe::fe` |
-| DNS | `dns_ok(name, PING_TIMEOUT)` | `DNS_NAMES`: `connectivitycheck.gstatic.com`, `cp.cloudflare.com`, `captive.apple.com` |
-| Web | `web_probe(probe, ctx)` | `WEB_PROBES` |
+| Internet | `tcp_time(fam, (ip, 443), 3)` | `IP_ANCHORS`: `1.1.1.1`, `2606:4700:4700::1111`, `8.8.8.8`, `2001:4860:4860::8888`, `9.9.9.9`, `2620:fe::fe` |
+| DNS | `dns_ok(name)` (`getaddrinfo`; True or an error) | `DNS_NAMES`: `connectivitycheck.gstatic.com`, `cp.cloudflare.com`, `captive.apple.com` |
+| Web | `web_probe(probe, SSL_CTX)` | `WEB_PROBES` |
 
-`WEB_PROBES` (`Probe(name, https, host, path, status, text)`):
+`IP_ANCHORS` starts with Cloudflare's IPv4 and IPv6 address; `has_route()` (UDP
+`connect()` to port 53, no packet is sent) and `internet_ok()` use only these two.
+
+`WEB_PROBES` are plain tuples `(https, host, path, status, text)`; the company is a comment:
 
 | Name | Scheme | URL | `ok` when |
 |---|---|---|---|
@@ -225,14 +239,16 @@ with empty lists. Otherwise all tasks start together through `race()`:
 - `fail`: an exception, or HTTP 429/5xx (error = `HttpError`);
 - `portal`: any other response.
 
-`race(tasks, timeout, enough)` runs each `(key, fn)` in its own daemon thread and
-collects results from a `queue.Queue` in finish order (exceptions become results). It
-returns when all tasks are done, when `enough(results)` is true, or at the deadline
-(`PING_TIMEOUT + 1` = 5 s). Here `enough` = one IP, one DNS name, one HTTP `ok` and one
-HTTPS `ok`. Tasks that are still running are left behind.
+`race(tasks, timeout, enough)` runs each `(key, fn)` in its own daemon thread. Each
+thread adds `(key, result)` to a list under a `threading.Condition` and notifies
+(exceptions become results). `race` waits on the condition and returns a copy of the
+list, in finish order, when all tasks are done, when `enough(results)` is true, or at
+the deadline (`PING_TIMEOUT + 1` = 5 s). Here `enough` = one IP, one DNS name, one HTTP
+`ok` and one HTTPS `ok`. Tasks that are still running are left behind; this deadline is
+also the only time limit of `dns_ok`.
 
 The evidence keeps the IP connect times that worked (fastest first), the names that
-resolved and every web result that finished.
+resolved and every web result that finished, as `(https, (state, ms, error))`.
 
 ### diagnose(ev) -> (problem or None, notes)
 
@@ -247,11 +263,12 @@ Rules, in this order:
 5. No IP: `NO_INTERNET` ("Names are found, but no server answers.").
 6. Otherwise: `BLOCKED` (detail = class name of the first web error).
 
-### run_ping() and show_checks(ev)
+### check_online(), run_ping() and show_checks(ev)
 
-`run_ping()` prints the header ("Checking..." only on a TTY) and runs up to two rounds:
-if round 1 gives a problem other than `NO_NETWORK` or `LOGIN`, it waits 1 s and runs
-round 2, whose result is final (worst case about 5 + 1 + 5 s).
+`check_online()` runs up to two rounds and returns `(ev, problem, notes)`: if round 1
+gives a problem other than `NO_NETWORK` or `LOGIN`, it waits 1 s and runs round 2, whose
+result is final (worst case about 5 + 1 + 5 s). `run_ping()` prints the header
+("Checking..." only on a TTY), calls it and prints the result.
 
 `show_checks(ev)` prints five rows (Network, Internet, DNS, Web, Secure web) with
 `OK`/`FAIL`/`WARN`/`--` tags. Internet shows the fastest anchor and its connect time.
@@ -259,15 +276,15 @@ Without a route the other rows show `--  not checked`. Ping mode exits with 0-6 
 
 ## BottomBar (terminal UI)
 
+- `term_size()`: `os.get_terminal_size()`, or 80x24 when stdout is not a terminal.
 - `start()`: only on a TTY of at least 40 columns and 5 rows. Sets the scroll region to
-  rows `1..rows-1` (`ESC[1;Nr`), hides the cursor (`ESC[?25l`) and installs a `SIGWINCH`
-  handler that sets the region again and redraws.
+  rows `1..rows-1` (`ESC[1;Nr`) and hides the cursor (`ESC[?25l`).
 - `draw(percent, label, text, color)`: writes the last row with save/restore cursor
   (`ESC 7` / `ESC 8`) and `ESC[2K`. Row = colored `Label: [ NN%]`, a `[####....]` bar if
   there are at least 10 free columns, then bold text. `color` is an SGR string:
   `"43;30"` checking, `"44;97"` ping and upload, `"42;30"` download. Does nothing when
-  the bar is off.
+  the bar is off. If the number of rows changed (the terminal was resized), it sets the
+  scroll region again first. There is no `SIGWINCH` handler.
 - `print(text)`: a normal line in the scroll area.
 - `stop()`: resets the region (`ESC[r`), clears the last row and shows the cursor.
-- Only the main thread writes to the terminal (workers never do). A `threading.Lock`
-  is taken by `draw`, `print`, `stop` and the `SIGWINCH` handler.
+- Only the main thread writes to the terminal (workers never do), so there is no lock.
