@@ -12,6 +12,8 @@ $ fastnetwork
 fastnetwork  (speed test)
   Example ISP  |  Istanbul, TR  |  server IST  |  IP 203.0.113.42
 
+  Connect  DNS 1.2 ms   TCP 17 ms   TLS 24 ms   first byte 42 ms   over IPv4
+  TCP RTT  IPv4 18 ms   IPv6 no answer
   Ping     18 ms   jitter 3 ms   lost 0 %
 
   Download
@@ -33,10 +35,22 @@ When the test ends, you get a summary:
   Ping               18 ms
   Jitter              3 ms
   Lost pings          0 %
-  Busy ping         210 ms
+  Busy ping          95 ms   download, +77 ms
+                    210 ms   upload, +192 ms
   Data used          78 MB
 ----------------------------------------------------
+  Connect      DNS 1.2 ms, TCP 17 ms, TLS 24 ms, first byte 42 ms, over IPv4
+  TCP RTT      IPv4 18 ms, IPv6 no answer
+  MTU          1500 bytes (MSS 1388)
+  Retransmits  0.41 % of upload packets
+  Link         wlo1, Wi-Fi, signal -58 dBm
+----------------------------------------------------
 ```
+
+The first block is the speed test. The second block shows the connection
+under it: how long each step of a new connection takes, whether IPv4 and IPv6
+work, the packet size, how many upload packets had to be sent again, and what
+kind of link you are on.
 
 ## Features
 
@@ -44,9 +58,13 @@ When the test ends, you get a summary:
   "no internet", "DNS is broken", "the Wi-Fi wants you to log in",
   "the connection dropped during the test" and more. Each one has a
   plain-English message, a tip and its own [exit code](#problems-and-exit-codes).
-- **It measures *busy ping*.** This is the ping while the download and upload
-  are running. The difference from the normal ping is the extra delay the
-  network adds when it is busy (bufferbloat).
+- **It measures *busy ping*.** This is the ping while the download runs and
+  while the upload runs, shown for each one. The difference from the normal
+  ping is the extra delay the network adds when it is busy (bufferbloat).
+- **It shows the connection details** that speed test web pages hide: the
+  time of each connection step (DNS, TCP, TLS, first byte, like `curl -w`),
+  IPv4 and IPv6 reachability, MTU and MSS, upload retransmissions and the link
+  type (Ethernet speed or Wi-Fi signal).
 - **It runs the same test every time,** so you can compare places.
 - **It needs nothing to install.** One Python file, standard library only.
 
@@ -139,11 +157,16 @@ fastnetwork --ping >/dev/null && echo "online" || echo "offline"
 |---|---|---|
 | **Download** | How fast you get data: websites, videos, files. | Bigger |
 | **Upload** | How fast you send data: video calls, sending files. | Bigger |
-| **Ping** | Time for a small message to go to the server and come back. | Smaller |
+| **Ping** | Time for a small message to go to the server and come back, without the server's own work time. | Smaller |
 | **Jitter** | How much the ping changes from one try to the next. | Smaller |
 | **Lost pings** | Pings that never came back. | 0 % |
-| **Busy ping** | Ping measured *while* the download and upload tests are running. | Close to Ping |
+| **Busy ping** | Ping measured *while* the download runs and *while* the upload runs, and how much higher it is than Ping. | Close to Ping |
 | **Data used** | How much data the test used. | — |
+| **Connect** | Time of each step of a new connection to the test server: DNS, TCP, TLS and the first byte of the answer. | Smaller |
+| **TCP RTT** | Time to open a TCP connection to the server's IPv4 and its IPv6 address. "no answer" means that way does not work on your network. | Smaller |
+| **MTU** | The largest packet on the way to the server, and the MSS (the data in one full packet). | — |
+| **Retransmits** | Upload packets that were lost and sent again. | 0 % |
+| **Link** | Your connection: Ethernet and its speed, or Wi-Fi and its signal strength in dBm. | — |
 
 `fastnetwork` shows only the measured numbers. It does not rate them.
 
@@ -184,7 +207,7 @@ The test is the same every time:
 
 | Step | What it does |
 |---|---|
-| 1. Check the network | the same checks as `--ping`, then the test server |
+| 1. Check the network | the same checks as `--ping`, then a timed connection to the test server |
 | 2. Ping | 20 times |
 | 3. Download | 10 seconds, 6 connections |
 | 4. Upload | 10 seconds, 6 connections |
@@ -199,11 +222,28 @@ Some details about accuracy:
   still waiting to be sent and subtracts them. Without this, upload speeds
   would look too high.
 - **Ping is an HTTPS round trip,** not an ICMP ping. Many public networks block
-  ICMP. The server's own processing time (from the `Server-Timing` header) is
-  subtracted, and the first request on each connection is not counted
-  because it includes the TLS handshake.
+  ICMP. The server's own processing time is subtracted. It is read from the
+  `Server-Timing` header the same way as in Cloudflare's own speed test
+  (`cfReqDur`, or else the sum of the `cfSpeed...` values). The first request
+  on each connection is not counted because it includes the TLS handshake.
+  The result is usually a few ms higher than an ICMP ping, because a web
+  request carries more data and goes through more software.
 - **Busy ping** is measured on a separate connection every 0.4 seconds
-  while the download and upload tests are running.
+  while the download and upload tests are running. The first 2 seconds of each
+  direction are not counted, so only pings on a full line are used.
+- **Connect** times one new connection step by step, like `curl -w`. The DNS
+  time can be close to 0 when your computer already knows the address.
+- **TCP RTT** is the median of 5 TCP handshakes to the first IPv4 and the
+  first IPv6 address of the test server. No data is sent.
+- **MTU and MSS** come from the operating system's TCP connection to the test
+  server. The MSS can be smaller than the MTU allows, because the server can
+  ask for smaller packets (Cloudflare does).
+- **Retransmits** are read from the operating system's TCP counters of the
+  upload connections (`TCP_INFO`). Only upload is shown: during the download
+  the server sends the packets, so only the server knows how many it sent again.
+- **Link** comes from the default route and the files in `/proc` and
+  `/sys/class/net`: the Ethernet speed the network card agreed on, or the
+  Wi-Fi signal level.
 - **Wi-Fi login pages** are found the same way as in `--ping`: the Google,
   Cloudflare and Apple test pages must give their exact answer (for example
   `204 No Content`). A login page answers with something else.
@@ -233,6 +273,9 @@ the Cloudflare data center closest to you.
 | Linux | Tested |
 | macOS | Should work, **not tested yet**. Reports are welcome. |
 | Windows | Not tested. |
+
+Retransmits, MTU and Link are read from Linux system files, so they are shown
+on Linux only. On other systems those rows are left out (the MSS is still shown).
 
 It works in any terminal that supports ANSI escape codes. If the output is not
 a terminal (for example `fastnetwork > result.txt`), the status bar and colors

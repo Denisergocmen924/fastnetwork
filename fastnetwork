@@ -29,6 +29,7 @@ WARMUP = 2.0             # seconds at the start that are not counted
 DOWN_REQ = 25_000_000    # bytes asked for in one download request
 UP_REQ = 10_000_000      # bytes sent in one upload request
 SNDBUF = 512 * 1024      # socket send buffer for upload
+RTT_SAMPLES = 5          # TCP handshakes to the test server, for IPv4 and for IPv6
 
 # key: (exit code, title, what happened, what to do)
 PROBLEMS = {
@@ -229,6 +230,10 @@ def has_route():
     return False
 
 
+def ms_since(t):
+    return (time.perf_counter() - t) * 1000
+
+
 def tcp_time(fam, addr, timeout=3):
     """Time (ms) to open a TCP connection, or None if it failed."""
     t = time.perf_counter()
@@ -236,7 +241,7 @@ def tcp_time(fam, addr, timeout=3):
         with socket.socket(fam, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(addr)
-        return (time.perf_counter() - t) * 1000
+        return ms_since(t)
     except OSError:
         return None
 
@@ -284,18 +289,107 @@ def server_info():
         close(conn)
 
 
+def server_ms(r):
+    """Time (ms) the server worked on a request, read from the Server-Timing header
+    the same way as Cloudflare's own speed test: cfReqDur if it is there, else the
+    sum of the cfSpeed... values (today cfSpeedEdge and cfSpeedWorker), else 0."""
+    req = speed = 0.0
+    for metric in (r.getheader("Server-Timing") or "").split(","):
+        name, *params = metric.split(";")
+        name = name.strip().lower()
+        for param in params:
+            k, _, v = param.partition("=")
+            if k.strip().lower() != "dur":
+                continue
+            try:
+                d = float(v.strip().strip('"'))
+            except ValueError:
+                continue
+            if name in ("cfreqdur", "cfrequestdur", "cfreqduration", "cfrequestduration"):
+                req = d
+            elif name.startswith("cfspeed"):
+                speed += d
+    if req > 0.01:
+        return req
+    return speed if speed > 0.01 else 0.0
+
+
 def ping(conn):
     """One tiny request. Returns round trip time in ms (server work removed)."""
     t = time.perf_counter()
     r, _ = get(conn, "/__down?bytes=0")
-    ms = (time.perf_counter() - t) * 1000
-    st = r.getheader("Server-Timing") or ""
-    if "dur=" in st:
-        try:
-            ms -= float(st.split("dur=")[1].split(",")[0].split(";")[0])
-        except ValueError:
-            pass
-    return max(ms, 0.0)
+    return max(ms_since(t) - server_ms(r), 0.0)
+
+
+def tcp_info(sock):
+    """Linux only: path MTU, and retransmitted and sent data segments of a TCP
+    socket (from TCP_INFO). Empty on other systems and on old kernels."""
+    if not sys.platform.startswith("linux"):
+        return {}
+    try:
+        b = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 160)
+    except (AttributeError, OSError):
+        return {}
+    if len(b) < 160:
+        return {}
+
+    def u32(offset):  # field offsets of struct tcp_info in linux/tcp.h
+        return int.from_bytes(b[offset:offset + 4], sys.byteorder)
+    return {"mtu": u32(60), "retrans": u32(100), "segs": u32(156)}
+
+
+def mss(sock):
+    """Bytes of data in one full TCP packet, or None."""
+    try:
+        return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
+    except (AttributeError, OSError):
+        return None
+
+
+def read_file(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def link_info():
+    """Linux only: the interface of the default route and what it is, for example
+    "enp4s0, Ethernet 1000 Mbps" or "wlo1, Wi-Fi, signal -52 dBm". None elsewhere."""
+    best = None
+    for line in read_file("/proc/net/route").splitlines()[1:]:
+        f = line.split()  # Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+        if len(f) > 7 and f[1] == "00000000" and f[7] == "00000000" and f[6].isdigit():
+            if best is None or int(f[6]) < best[0]:
+                best = (int(f[6]), f[0])
+    if best is None:  # no IPv4 default route: try IPv6
+        for line in read_file("/proc/net/ipv6_route").splitlines():
+            f = line.split()  # destination, prefix length, ..., metric, ..., iface
+            if len(f) == 10 and f[0] == "0" * 32 and f[1] == "00" and f[9] != "lo":
+                if best is None or int(f[5], 16) < best[0]:
+                    best = (int(f[5], 16), f[9])
+    if best is None:
+        return None
+    name = best[1]
+    sysdir = "/sys/class/net/" + name
+    if os.path.isdir(sysdir + "/wireless"):
+        text = name + ", Wi-Fi"
+        for line in read_file("/proc/net/wireless").splitlines():
+            k, _, v = line.partition(":")
+            f = v.split()  # status, link quality, signal level (dBm), noise ...
+            if k.strip() == name and len(f) > 2:
+                try:
+                    level = float(f[2].rstrip("."))
+                except ValueError:
+                    break
+                if level < 0:
+                    text += f", signal {level:.0f} dBm"
+        return text
+    speed = read_file(sysdir + "/speed").strip()
+    if os.path.exists(sysdir + "/device") and speed.isdigit() and int(speed) > 0:
+        return f"{name}, Ethernet {speed} Mbps"
+    return name  # a VPN, a bridge, or a link that does not report its speed
 
 
 def queued(sock):
@@ -316,8 +410,27 @@ def queued(sock):
 class Counter:
     def __init__(self):
         self.n = 0
-        self.socks = set()  # upload sockets
+        self.socks = set()  # open upload sockets
+        self.retrans = self.segs = 0  # TCP counts of closed upload sockets (Linux)
         self.lock = threading.Lock()
+
+    def drop(self, sock):
+        """An upload socket is closing: keep its TCP counts."""
+        info = tcp_info(sock)
+        with self.lock:
+            self.socks.discard(sock)
+            self.retrans += info.get("retrans", 0)
+            self.segs += info.get("segs", 0)
+
+    def retrans_pct(self):
+        """Upload packets that TCP had to send again, in % (Linux). None elsewhere."""
+        with self.lock:
+            r, n = self.retrans, self.segs
+            for s in self.socks:
+                info = tcp_info(s)
+                r += info.get("retrans", 0)
+                n += info.get("segs", 0)
+        return r / n * 100 if n else None
 
     def add(self, k):
         with self.lock:
@@ -388,12 +501,13 @@ UPLOAD_DATA = os.urandom(CHUNK)
 
 
 def upload_worker(stop, counter, errors):
-    conn = None
+    conn = sock = None
     while not stop.is_set():
         try:
             if conn is None:
                 conn = connect(sndbuf=SNDBUF)
-                counter.socks.add(conn.sock)
+                sock = conn.sock  # kept: http.client may drop conn.sock on an error
+                counter.socks.add(sock)
             conn.putrequest("POST", PATH + "/__up")
             for k, v in HEADERS.items():
                 conn.putheader(k, v)
@@ -414,13 +528,13 @@ def upload_worker(stop, counter, errors):
                 raise HttpError(r.status)
         except Exception as e:
             errors.append(e)
-            if conn:
-                counter.socks.discard(conn.sock)
+            if sock:
+                counter.drop(sock)
             close(conn)
-            conn = None
+            conn = sock = None
             stop.wait(0.5)
-    if conn:
-        counter.socks.discard(conn.sock)
+    if sock:
+        counter.drop(sock)
     close(conn)
 
 
@@ -431,7 +545,8 @@ def busy_ping_worker(stop, results):
             if conn is None:
                 conn = connect(3)
                 ping(conn)  # first one includes the handshake; skip it
-            results.append(ping(conn))
+            ms = ping(conn)
+            results.append((time.monotonic(), ms))
         except Exception:
             close(conn)
             conn = None
@@ -442,6 +557,68 @@ def busy_ping_worker(stop, results):
 # ----------------------------------------------------------------------------
 # Test steps
 # ----------------------------------------------------------------------------
+def tcp_rtt(fam, addr):
+    """Median time (ms) of RTT_SAMPLES TCP handshakes, or None if none worked."""
+    times = []
+    for _ in range(RTT_SAMPLES):
+        ms = tcp_time(fam, addr, 2)
+        if ms is None:
+            break
+        times.append(ms)
+    return median(times) if times else None
+
+
+def measure_connect():
+    """Time each step of a new connection to the test server (like curl -w),
+    then the TCP handshake to its IPv4 and to its IPv6 address."""
+    if HTTPS:  # used to split HOST into host and port, and to send the request
+        c = http.client.HTTPSConnection(HOST, timeout=8, context=SSL_CTX)
+    else:
+        c = http.client.HTTPConnection(HOST, timeout=8)
+    t = time.perf_counter()
+    addrs = socket.getaddrinfo(c.host, c.port, type=socket.SOCK_STREAM)
+    out = {"dns": ms_since(t)}
+    try:
+        err = None
+        for fam, kind, proto, _, addr in addrs:  # in the same order as http.client
+            c.sock = socket.socket(fam, kind, proto)
+            c.sock.settimeout(8)
+            t = time.perf_counter()
+            try:
+                c.sock.connect(addr)
+                err = None
+                break
+            except OSError as e:
+                c.sock.close()
+                err = e
+        if err:
+            raise err
+        out["tcp"] = ms_since(t)
+        out["ipv6"] = fam == socket.AF_INET6
+        c.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if HTTPS:
+            t = time.perf_counter()
+            c.sock = SSL_CTX.wrap_socket(c.sock, server_hostname=c.host)
+            out["tls"] = ms_since(t)
+        t = time.perf_counter()
+        get(c, "/__down?bytes=0")
+        out["first"] = ms_since(t)
+        out["mss"] = mss(c.sock)
+        out["mtu"] = tcp_info(c.sock).get("mtu")
+    finally:
+        close(c)
+
+    first = {}  # the first address of each family
+    for fam, _, _, _, addr in addrs:
+        if fam in (socket.AF_INET, socket.AF_INET6):
+            first.setdefault(fam, addr)
+    tasks = [(fam, lambda f=fam, a=a: tcp_rtt(f, a)) for fam, a in first.items()]
+    names = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"}
+    # IPv4/IPv6 -> ms, or None when there was no answer. Missing: no address.
+    out["rtt"] = {names[fam]: ms for fam, ms in race(tasks, RTT_SAMPLES * 2 + 1)}
+    return out
+
+
 def check_network(bar):
     """The same check as --ping, then the test server."""
     bar.draw(0, "Checking", "network...", "43;30")
@@ -451,6 +628,7 @@ def check_network(bar):
         raise problem
     bar.draw(50, "Checking", "test server...", "43;30")
     try:
+        conn = measure_connect()
         info = server_info()
     except Exception as e:
         p = classify(e)
@@ -458,7 +636,7 @@ def check_network(bar):
             p = Problem("BLOCKED", p.detail) if internet_ok() else Problem("NO_INTERNET")
         raise p
     bar.draw(100, "Checking", "ok", "43;30")
-    return info
+    return info, conn
 
 
 def measure_ping(bar):
@@ -554,6 +732,7 @@ def measure_transfer(bar, label, worker, color):
             if t - last_move > 6 or (n == 0 and el >= 8):
                 raise stalled(errors)
             if el >= SECONDS:
+                retrans = counter.retrans_pct()  # read before the sockets close
                 break
     finally:
         stop.set()
@@ -561,7 +740,8 @@ def measure_transfer(bar, label, worker, color):
     if not result:
         result = mbps(counter.get(), time.monotonic() - t0)
     bar.draw(100, label, fmt_speed(result), color)
-    return result, counter.sent(), (median(busy) if busy else None)
+    loaded = [ms for t, ms in busy if t - t0 >= WARMUP]  # only when the line is full
+    return result, counter.sent(), (median(loaded) if loaded else None), retrans
 
 
 # ----------------------------------------------------------------------------
@@ -768,11 +948,35 @@ def run_ping():
 # ----------------------------------------------------------------------------
 # Results
 # ----------------------------------------------------------------------------
+def fmt_ms(ms):
+    return f"{ms:.1f} ms" if ms < 10 else f"{ms:.0f} ms"
+
+
+def connect_text(c, sep):
+    parts = [f"DNS {fmt_ms(c['dns'])}", f"TCP {fmt_ms(c['tcp'])}"]
+    if "tls" in c:
+        parts.append(f"TLS {fmt_ms(c['tls'])}")
+    parts.append(f"first byte {fmt_ms(c['first'])}")
+    parts.append("over IPv6" if c["ipv6"] else "over IPv4")
+    return sep.join(parts)
+
+
+def rtt_text(rtt, sep):
+    parts = []
+    for name in ("IPv4", "IPv6"):
+        if name not in rtt:
+            parts.append(name + " no address")
+        elif rtt[name] is None:
+            parts.append(name + " no answer")
+        else:
+            parts.append(f"{name} {fmt_ms(rtt[name])}")
+    return sep.join(parts)
+
+
 def report(r):
     """Print the measured values. Only what was measured, no ratings."""
     dl, ul = r.get("down"), r.get("up")
     pg, jt, loss = r.get("ping"), r.get("jitter"), r.get("loss")
-    busy = max((x for x in (r.get("busy_down"), r.get("busy_up")) if x is not None), default=None)
 
     line = "-" * 52
     print(line)
@@ -784,11 +988,34 @@ def report(r):
         print(f"  Ping         {pg:>8.0f} ms")
         print(f"  Jitter       {jt:>8.0f} ms")
         print(f"  Lost pings   {loss:>8.0f} %")
-    if busy is not None:
-        print(f"  Busy ping    {busy:>8.0f} ms")
+    name = "Busy ping"
+    for key, what in (("busy_down", "download"), ("busy_up", "upload")):
+        busy = r.get(key)
+        if busy is not None:
+            more = f", {round(busy) - round(pg):+d} ms" if pg is not None else ""
+            print(f"  {name:<11}{busy:>10.0f} ms   {dim(what + more)}")
+            name = ""
     used = (r.get("down_bytes", 0) + r.get("up_bytes", 0)) / 1e6
     print(f"  Data used    {used:>8.0f} MB")
     print(line)
+
+    rows, c = [], r.get("conn")
+    if c:
+        rows.append(("Connect", connect_text(c, ", ")))
+        rows.append(("TCP RTT", rtt_text(c["rtt"], ", ")))
+        if c.get("mtu"):
+            size = f" (MSS {c['mss']})" if c.get("mss") else ""
+            rows.append(("MTU", f"{c['mtu']} bytes{size}"))
+        elif c.get("mss"):
+            rows.append(("MSS", f"{c['mss']} bytes"))
+    if r.get("retrans_up") is not None:
+        rows.append(("Retransmits", f"{r['retrans_up']:.2f} % of upload packets"))
+    if r.get("link"):
+        rows.append(("Link", r["link"]))
+    for k, v in rows:
+        print(f"  {k:<13}{v}")
+    if rows:
+        print(line)
 
 
 def show_problem(p):
@@ -823,7 +1050,8 @@ PING CHECK (--ping)
   Exit code 0 = online. Other codes are listed below.
 
 THE TEST IS THE SAME EVERY TIME
-  1. Check the network (the same checks as --ping, then the test server)
+  1. Check the network (the same checks as --ping), then time a new
+     connection to the test server
   2. Ping: 20 times
   3. Download: 10 seconds
   4. Upload: 10 seconds
@@ -836,13 +1064,28 @@ RESULTS
                Bigger is better. Mbps = megabits per second.
   Upload       How fast you SEND data. Video calls and sending files use it.
                Bigger is better.
-  Ping         Time for a small message to go and come back.
-               Smaller is better. ms = milliseconds (1000 ms = 1 second).
+  Ping         Time for a small message to go and come back, without the
+               time the server needs to answer. Smaller is better.
+               ms = milliseconds (1000 ms = 1 second).
   Jitter       How much the ping changes. Smaller is better.
   Lost pings   Pings that did not come back. 0 % is best.
-  Busy ping    Ping during the download and upload.
+  Busy ping    Ping while the download runs and while the upload runs (not
+               in the first 2 seconds), and how much higher it is than Ping.
                Closer to Ping is better.
   Data used    How much internet data the test used.
+
+  Connect      Time of each step of a new connection to the test server:
+               DNS (find its address; fast when the address is already
+               known), TCP (connect), TLS (start encryption), first byte.
+  TCP RTT      Time to open a TCP connection to the server's IPv4 and IPv6
+               address. "no answer": that way does not work on your network.
+  MTU          Largest packet on the way to the server (Linux only), and
+               MSS: the data in one full packet. The server can ask for a
+               smaller MSS than the MTU allows.
+  Retransmits  Upload packets that had to be sent again. 0 % is best.
+               Linux only.
+  Link         Your network connection: Ethernet and its speed, or Wi-Fi
+               and its signal (closer to 0 dBm is stronger). Linux only.
 
 PROBLEMS AND EXIT CODES
   0    OK                    The test finished.
@@ -887,7 +1130,8 @@ def main():
     bar.start()
     try:
         bar.print(bold("fastnetwork") + dim("  (speed test)"))
-        info = check_network(bar)
+        info, conn = check_network(bar)
+        results.update(conn=conn, link=link_info())
         where = ", ".join(x for x in (info.get("city"), info.get("country") or info.get("trace_loc")) if x)
         isp = info.get("asOrganization")
         server = info.get("colo") or info.get("trace_colo") or HOST
@@ -895,6 +1139,8 @@ def main():
         parts = [p for p in (isp, where, f"server {server}", f"IP {ip}" if ip else None) if p]
         bar.print(dim("  " + "  |  ".join(parts)))
         bar.print()
+        bar.print(f"  {cyan('Connect')}  {connect_text(conn, '   ')}")
+        bar.print(f"  {cyan('TCP RTT')}  {rtt_text(conn['rtt'], '   ')}")
 
         pg, jt, loss = measure_ping(bar)
         results.update(ping=pg, jitter=jt, loss=loss)
@@ -902,13 +1148,13 @@ def main():
         bar.print()
 
         bar.print(f"  {green('Download')}")
-        dl, db, bd = measure_transfer(bar, "Download", download_worker, "42;30")
+        dl, db, bd, _ = measure_transfer(bar, "Download", download_worker, "42;30")
         results.update(down=dl, down_bytes=db, busy_down=bd)
         bar.print()
 
         bar.print(f"  {green('Upload')}")
-        ul, ub, bu = measure_transfer(bar, "Upload", upload_worker, "44;97")
-        results.update(up=ul, up_bytes=ub, busy_up=bu)
+        ul, ub, bu, rt = measure_transfer(bar, "Upload", upload_worker, "44;97")
+        results.update(up=ul, up_bytes=ub, busy_up=bu, retrans_up=rt)
         bar.print()
     except KeyboardInterrupt:
         bar.stop()
